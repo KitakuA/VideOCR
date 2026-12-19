@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import os
 import sys
 from contextlib import nullcontext
@@ -124,6 +125,13 @@ def main() -> None:
     parser.add_argument('--use_server_model', type=lambda x: x.lower() == 'true', default=False, help='Enable usage of server model (default: false)')
     parser.add_argument('--brightness_threshold', type=restricted_int(0, 255), default=None, help='Brightness threshold')
     parser.add_argument('--ssim_threshold', type=restricted_int(0, 100), default=94, help='SSIM similarity threshold for initial frame filtering in Step 1 (default: 94)')
+    parser.add_argument('--filter_mode', type=str, choices=['ssim', 'typewriter'], default='ssim', help='Step 1 frame filtering mode: ssim (default) or typewriter (Peak-State for typewriter/fade/long videos)')
+    parser.add_argument('--peak_thresh', type=restricted_int(0, 255), default=195, help='Text brightness threshold for typewriter Peak-State mode (default: 195)')
+    parser.add_argument('--peak_invert', type=lambda x: x.lower() == 'true', default=False, help='Invert luminance for dark text on bright background in typewriter mode (default: false)')
+    parser.add_argument('--peak_tophat', type=lambda x: x.lower() == 'true', default=False, help='Enable Top-Hat/Black-Hat filter to reject bright translucent boxes in typewriter mode (default: false)')
+    parser.add_argument('--peak_min_ms', type=restricted_int(min_val=1), default=150, help='Minimum subtitle duration in milliseconds for typewriter mode (default: 150)')
+    parser.add_argument('--peak_workers', type=restricted_int(min_val=0), default=0, help='Number of parallel worker processes for typewriter mode (0 = auto, default: 0)')
+    parser.add_argument('--peak_skip_nonref', type=lambda x: x.lower() == 'true', default=True, help='Skip non-reference (B) frames during decode in typewriter mode for faster processing (default: true)')
     parser.add_argument('--subtitle_position', type=str, choices=['center', 'left', 'right', 'any'], default='center', help='Subtitle position alignment (default: center)')
     parser.add_argument('--frames_to_skip', type=restricted_int(min_val=0), default=1, help='Frames to skip (default: 1)')
     parser.add_argument('--normalize_to_simplified_chinese', type=lambda x: x.lower() == 'true', default=True, help='Normalize Traditional Chinese characters to Simplified Chinese (default: true)')
@@ -219,7 +227,14 @@ def main() -> None:
                 disable_stitching=args.disable_stitching,
                 subtitle_alignments=[args.subtitle_alignment, args.subtitle_alignment2],
                 save_ocr_images=args.save_ocr_images,
-                ocr_images_output_dir=args.ocr_images_output_dir
+                ocr_images_output_dir=args.ocr_images_output_dir,
+                filter_mode=args.filter_mode,
+                peak_thresh=args.peak_thresh,
+                peak_invert=args.peak_invert,
+                peak_tophat=args.peak_tophat,
+                peak_min_ms=args.peak_min_ms,
+                peak_workers=args.peak_workers if args.peak_workers > 0 else None,
+                peak_skip_nonref=args.peak_skip_nonref,
             )
     except ValueError as e:
         print(f"Error: {e}")
@@ -227,4 +242,5 @@ def main() -> None:
 
 
 if __name__ == '__main__':
+    multiprocessing.freeze_support()
     main()

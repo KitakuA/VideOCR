@@ -13,7 +13,9 @@ def save_subtitles_to_file(
         brightness_threshold: int | None = None, ssim_threshold: int = 94, subtitle_position: str = "center", frames_to_skip: int = 1,
         crop_zones: list[dict[str, int]] | None = None, ocr_image_max_width: int = 720, disable_stitching: bool = False, post_processing: bool = False,
         min_subtitle_duration_sec: float = 0.2, normalize_to_simplified_chinese: bool = True, subtitle_alignments: list[str | None] | None = None,
-        save_ocr_images: bool = False, ocr_images_output_dir: str = 'ocr_images') -> None:
+        save_ocr_images: bool = False, ocr_images_output_dir: str = 'ocr_images',
+        filter_mode: str = 'ssim', peak_thresh: int = 195, peak_invert: bool = False, peak_tophat: bool = False,
+        peak_min_ms: int = 150, peak_workers: int | None = None, peak_skip_nonref: bool = True) -> None:
 
     if crop_zones is None:
         crop_zones = []
@@ -44,7 +46,10 @@ def save_subtitles_to_file(
             use_gpu, ocr_engine, lang, use_angle_cls, time_start, time_end, conf_threshold,
             use_fullframe, brightness_threshold, ssim_threshold, subtitle_position,
             frames_to_skip, crop_zones, ocr_image_max_width, disable_stitching,
-            normalize_to_simplified_chinese, save_ocr_images, ocr_images_output_dir
+            normalize_to_simplified_chinese, save_ocr_images, ocr_images_output_dir,
+            filter_mode=filter_mode, peak_thresh=peak_thresh, peak_invert=peak_invert,
+            peak_tophat=peak_tophat, peak_min_ms=peak_min_ms, peak_workers=peak_workers,
+            peak_skip_nonref=peak_skip_nonref,
         )
     except Exception as e:
         print(f"\nError: {e}", flush=True)

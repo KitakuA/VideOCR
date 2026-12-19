@@ -12,10 +12,11 @@ import threading
 from typing import Any, cast
 
 import av
+import cv2
 import fast_ssim
 import wordninja_enhanced as wordninja
 
-from . import utils
+from . import peak_filter, utils
 from .models import PredictedFrames, PredictedSubtitle
 from .pyav_adapter import Capture, VideoDecodeError, get_video_properties
 
@@ -24,6 +25,7 @@ class Video:
     path: str
     lang: str
     use_fullframe: bool
+    filter_mode: str
     paddleocr_path: str
     google_lens_path: str
     post_processing: bool
@@ -45,6 +47,7 @@ class Video:
 
     def __init__(self, path: str, paddleocr_path: str, det_model_dir: str, rec_model_dir: str, cls_model_dir: str, google_lens_path: str) -> None:
         self.path = path
+        self.filter_mode = "ssim"
         self.paddleocr_path = paddleocr_path
         self.det_model_dir = det_model_dir
         self.rec_model_dir = rec_model_dir
@@ -65,11 +68,14 @@ class Video:
     def run_ocr(self, use_gpu: bool, ocr_engine: str, lang: str, use_angle_cls: bool, time_start: str, time_end: str, conf_threshold: int,
                 use_fullframe: bool, brightness_threshold: int | None, ssim_threshold: int, subtitle_position: str, frames_to_skip: int,
                 crop_zones: list[dict[str, int]], ocr_image_max_width: int, disable_stitching: bool, normalize_to_simplified_chinese: bool,
-                save_ocr_images: bool, ocr_images_output_dir: str) -> None:
+                save_ocr_images: bool, ocr_images_output_dir: str,
+                filter_mode: str = "ssim", peak_thresh: int = 195, peak_invert: bool = False, peak_tophat: bool = False,
+                peak_min_ms: int = 150, peak_workers: int | None = None, peak_skip_nonref: bool = True) -> None:
         conf_threshold_ratio = conf_threshold / 100
         ssim_threshold_ratio = ssim_threshold / 100
         self.lang = lang
         self.use_fullframe = use_fullframe
+        self.filter_mode = filter_mode
         self.validated_zones = []
         self.pred_frames_zone1 = []
         self.pred_frames_zone2 = []
@@ -157,8 +163,14 @@ class Video:
                 crop_x_coded = crop_x
                 crop_w_coded = crop_w
 
+            coded_x1 = max(0, min(max(0, self.coded_width - 2), crop_x_coded))
+            coded_y1 = max(0, min(max(0, self.height - 2), crop_y))
+            coded_x2 = max(coded_x1 + 2, min(self.coded_width, coded_x1 + crop_w_coded))
+            coded_y2 = max(coded_y1 + 2, min(self.height, coded_y1 + crop_h))
+
             val_zone['w'] = target_w
             val_zone['h'] = target_h
+            val_zone['crop_box_coded'] = (coded_x1, coded_y1, coded_x2, coded_y2)
             val_zone['crop_str'] = f"{crop_w_coded}:{crop_h}:{crop_x_coded}:{crop_y}"
             val_zone['scale_str'] = f"{target_w}:{target_h}:flags=area:threads=1"
 
@@ -401,29 +413,11 @@ class Video:
                     error_list.append(e)
                     stop_event.set()
 
-            # Start Threads
-            producer = threading.Thread(target=producer_thread)
-            producer.start()
-
-            num_workers = num_writers = (os.cpu_count() or 1) // 4 + 1
-            workers: list[threading.Thread] = []
-            for _ in range(num_workers):
-                t = threading.Thread(target=worker_thread)
-                t.start()
-                workers.append(t)
-
-            writers: list[threading.Thread] = []
-            for _ in range(num_writers):
-                t = threading.Thread(target=writer_thread)
-                t.start()
-                writers.append(t)
-
             def flush_batch(batch: list[Any], counter: int, zone_idx: int, prefix: str, out_dir: str, target_map: dict[str, Any]) -> int:
                 queue_args = utils.prepare_stitch_batch(batch, counter, zone_idx, prefix, out_dir, target_map, zone_cols[zone_idx], GRID_SPACING, FILENAME_ZERO_PADDING)
                 write_queue.put(queue_args)
                 return counter + 1
 
-            # Consumer Logic
             base_dir = ocr_images_output_dir if save_ocr_images else temp_dir
             det_stitched_dir = os.path.join(base_dir, "detection_input")
             utils.make_clean_ocr_image_dir(det_stitched_dir)
@@ -431,136 +425,250 @@ class Video:
             det_stitch_map: dict[str, list[dict[str, Any]]] = {}
             det_counter = 0
             det_batches: dict[int, list[Any]] = {0: [], 1: []}
+            peak_event_times: dict[tuple[int, int], tuple[float, float]] = {}
+            num_workers = num_writers = (os.cpu_count() or 1) // 4 + 1
+            ocr_end = 0
 
-            prev_samples = [None] * len(self.validated_zones) if self.validated_zones else [None]
-            expected_index = None
-            success = False
+            if filter_mode == "typewriter":
+                zones_coded = [cast(tuple[int, int, int, int], z['crop_box_coded']) for z in self.validated_zones]
 
-            try:
-                while expected_index is None and not stop_event.is_set():
-                    if error_list:
-                        break
-                    try:
-                        expected_index = start_index_queue.get(timeout=0.1)
-                    except queue.Empty:
-                        if not producer.is_alive():
-                            break
-                        continue
+                def _peak_progress(curr_pts_ms: float, frames_seen: int) -> None:
+                    curr_rel_ms = max(0.0, curr_pts_ms - self.start_time_offset_ms)
+                    curr_str = utils.get_srt_timestamp_from_ms(curr_rel_ms).split(',')[0]
+                    print(f"\rStep 1/3: Processing video... Current: {curr_str} / {target_end_str}, Frame: {frames_seen}", end="", flush=True)
 
-                if expected_index is not None:
-                    buffer: dict[int, tuple[float, Any]] = {}
-                    while not stop_event.is_set():
-                        if error_list:
-                            break
+                peak_events, total_peak_frames = peak_filter.extract_peak_events(
+                    video_path=self.path,
+                    zones_coded=zones_coded,
+                    vid_w=self.width,
+                    start_ms=target_start_ms,
+                    end_ms=target_end_ms,
+                    start_time_offset_ms=self.start_time_offset_ms,
+                    duration_ms=float(self.duration_ms),
+                    bright_thresh=peak_thresh,
+                    invert=peak_invert,
+                    use_tophat=peak_tophat,
+                    min_dur_ms=float(peak_min_ms),
+                    workers=peak_workers,
+                    skip_nonref=peak_skip_nonref,
+                    progress_callback=_peak_progress,
+                    cancel_event=stop_event,
+                )
 
-                        try:
-                            item = processed_queue.get(timeout=0.1)
-                        except queue.Empty:
-                            if not producer.is_alive() and all(not w.is_alive() for w in workers) and processed_queue.empty():
-                                break
-                            continue
+                if total_peak_frames > 0:
+                    if target_end_ms is not None:
+                        print(f"\rStep 1/3: Processing video... Current: {target_end_str} / {target_end_str}, Frame: {total_peak_frames}", end="")
+                        print("\nReached end time. Stopping.", flush=True)
+                    else:
+                        final_rel_ms = float(self.duration_ms) if self.duration_ms > 0 else (
+                            max((e.end_ms - self.start_time_offset_ms for e in peak_events), default=0.0)
+                        )
+                        final_str = utils.get_srt_timestamp_from_ms(max(0.0, final_rel_ms)).split(',')[0]
+                        print(f"\rStep 1/3: Processing video... Current: {final_str} / {target_end_str}, Frame: {total_peak_frames}", flush=True)
 
-                        current_index, timestamp_ms, images_to_process = item
-                        buffer[current_index] = (timestamp_ms, images_to_process)
+                writers: list[threading.Thread] = []
+                for _ in range(num_writers):
+                    t = threading.Thread(target=writer_thread)
+                    t.start()
+                    writers.append(t)
 
-                        # Process buffer sequentially
-                        while expected_index in buffer:
-                            timestamp_ms, images_to_process = buffer.pop(expected_index)
-                            self.frame_timestamps[expected_index] = timestamp_ms
+                success = False
+                try:
+                    zone_event_counters: dict[int, int] = {0: 0, 1: 0}
+                    for ev in peak_events:
+                        z_idx = ev.zone_idx
+                        z_info = self.validated_zones[z_idx]
+                        target_w = int(z_info['w'])
+                        target_h = int(z_info['h'])
 
-                            if expected_index % 15 == 0:
-                                curr_str = utils.get_srt_timestamp_from_ms(timestamp_ms - self.start_time_offset_ms).split(',')[0]
-                                print(f"\rStep 1/3: Processing video... Current: {curr_str} / {target_end_str}, Frame: {expected_index + 1}", end="", flush=True)
+                        rgb = cv2.cvtColor(ev.peak_frame_bgr, cv2.COLOR_BGR2RGB)
+                        if rgb.shape[1] != target_w or rgb.shape[0] != target_h:
+                            rgb = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
-                            if images_to_process is not None:
-                                for zone_data in images_to_process:
-                                    zone_idx = zone_data['zone_idx']
-                                    img = zone_data['img']
-                                    sample = zone_data['ssim_sample']
+                        img = utils.Frame(rgb.tobytes(), target_h, target_w)
+                        event_idx = zone_event_counters[z_idx]
+                        zone_event_counters[z_idx] += 1
 
-                                    if ssim_threshold_ratio < 1:
-                                        if prev_samples[zone_idx] is not None:
-                                            score = fast_ssim.ssim(prev_samples[zone_idx].data, sample.data, sample.width, sample.height, channels=3, data_range=255)
-                                            if score > ssim_threshold_ratio:
-                                                prev_samples[zone_idx] = sample
-                                                continue
-                                        prev_samples[zone_idx] = sample
+                        peak_event_times[(event_idx, z_idx)] = (ev.start_ms, ev.end_ms)
+                        det_batches[z_idx].append({
+                            "img": img,
+                            "frame_idx": event_idx,
+                        })
 
-                                    det_batches[zone_idx].append({
-                                        "img": img,
-                                        "frame_idx": expected_index
-                                    })
-
-                                    if len(det_batches[zone_idx]) >= batch_limits[zone_idx]:
-                                        det_counter = flush_batch(det_batches[zone_idx], det_counter, zone_idx, "det_stitched", det_stitched_dir, det_stitch_map)
-                                        det_batches[zone_idx] = []
-
-                            expected_index += 1
+                        if len(det_batches[z_idx]) >= batch_limits[z_idx]:
+                            det_counter = flush_batch(det_batches[z_idx], det_counter, z_idx, "det_stitched", det_stitched_dir, det_stitch_map)
+                            det_batches[z_idx] = []
 
                     for z_idx in [0, 1]:
                         if det_batches[z_idx]:
                             det_counter = flush_batch(det_batches[z_idx], det_counter, z_idx, "det_stitched", det_stitched_dir, det_stitch_map)
 
-                    if not error_list and expected_index > 0:
-                        last_idx = expected_index - 1
-                        final_ms = self.frame_timestamps.get(last_idx, 0)
-                        final_str = utils.get_srt_timestamp_from_ms(final_ms - self.start_time_offset_ms).split(',')[0]
+                    success = True
+                except KeyboardInterrupt:
+                    raise
+                finally:
+                    is_aborting = not success or len(error_list) > 0
+                    if is_aborting:
+                        stop_event.set()
+                        while not write_queue.empty():
+                            try:
+                                write_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                    else:
+                        drain_event.set()
 
-                        if target_end_ms is not None:
-                            print(f"\rStep 1/3: Processing video... Current: {target_end_str} / {target_end_str}, Frame: {expected_index}", end="")
-                            print("\nReached end time. Stopping.", flush=True)
-                        else:
-                            print(f"\rStep 1/3: Processing video... Current: {final_str} / {target_end_str}, Frame: {expected_index}", flush=True)
+                    for w in writers:
+                        w.join()
 
-                success = True
+                    if error_list:
+                        raise error_list[0]
+            else:
+                # Start Threads (Standard SSIM mode)
+                producer = threading.Thread(target=producer_thread)
+                producer.start()
 
-            except KeyboardInterrupt:
-                raise
+                workers: list[threading.Thread] = []
+                for _ in range(num_workers):
+                    t = threading.Thread(target=worker_thread)
+                    t.start()
+                    workers.append(t)
 
-            finally:
-                is_aborting = not success or len(error_list) > 0
+                writers = []
+                for _ in range(num_writers):
+                    t = threading.Thread(target=writer_thread)
+                    t.start()
+                    writers.append(t)
 
-                if is_aborting:
-                    stop_event.set()
-                else:
-                    drain_event.set()
+                prev_samples = [None] * len(self.validated_zones) if self.validated_zones else [None]
+                expected_index = None
+                success = False
 
-                while not raw_queue.empty():
-                    try:
-                        raw_queue.get_nowait()
-                    except queue.Empty:
-                        break
-
-                while not processed_queue.empty():
-                    try:
-                        processed_queue.get_nowait()
-                    except queue.Empty:
-                        break
-
-                if is_aborting:
-                    while not write_queue.empty():
+                try:
+                    while expected_index is None and not stop_event.is_set():
+                        if error_list:
+                            break
                         try:
-                            write_queue.get_nowait()
+                            expected_index = start_index_queue.get(timeout=0.1)
+                        except queue.Empty:
+                            if not producer.is_alive():
+                                break
+                            continue
+
+                    if expected_index is not None:
+                        buffer: dict[int, tuple[float, Any]] = {}
+                        while not stop_event.is_set():
+                            if error_list:
+                                break
+
+                            try:
+                                item = processed_queue.get(timeout=0.1)
+                            except queue.Empty:
+                                if not producer.is_alive() and all(not w.is_alive() for w in workers) and processed_queue.empty():
+                                    break
+                                continue
+
+                            current_index, timestamp_ms, images_to_process = item
+                            buffer[current_index] = (timestamp_ms, images_to_process)
+
+                            # Process buffer sequentially
+                            while expected_index in buffer:
+                                timestamp_ms, images_to_process = buffer.pop(expected_index)
+                                self.frame_timestamps[expected_index] = timestamp_ms
+
+                                if expected_index % 15 == 0:
+                                    curr_str = utils.get_srt_timestamp_from_ms(timestamp_ms - self.start_time_offset_ms).split(',')[0]
+                                    print(f"\rStep 1/3: Processing video... Current: {curr_str} / {target_end_str}, Frame: {expected_index + 1}", end="", flush=True)
+
+                                if images_to_process is not None:
+                                    for zone_data in images_to_process:
+                                        zone_idx = zone_data['zone_idx']
+                                        img = zone_data['img']
+                                        sample = zone_data['ssim_sample']
+
+                                        if ssim_threshold_ratio < 1:
+                                            if prev_samples[zone_idx] is not None:
+                                                score = fast_ssim.ssim(prev_samples[zone_idx].data, sample.data, sample.width, sample.height, channels=3, data_range=255)
+                                                if score > ssim_threshold_ratio:
+                                                    prev_samples[zone_idx] = sample
+                                                    continue
+                                            prev_samples[zone_idx] = sample
+
+                                        det_batches[zone_idx].append({
+                                            "img": img,
+                                            "frame_idx": expected_index
+                                        })
+
+                                        if len(det_batches[zone_idx]) >= batch_limits[zone_idx]:
+                                            det_counter = flush_batch(det_batches[zone_idx], det_counter, zone_idx, "det_stitched", det_stitched_dir, det_stitch_map)
+                                            det_batches[zone_idx] = []
+
+                                expected_index += 1
+
+                        for z_idx in [0, 1]:
+                            if det_batches[z_idx]:
+                                det_counter = flush_batch(det_batches[z_idx], det_counter, z_idx, "det_stitched", det_stitched_dir, det_stitch_map)
+
+                        if not error_list and expected_index > 0:
+                            last_idx = expected_index - 1
+                            final_ms = self.frame_timestamps.get(last_idx, 0)
+                            final_str = utils.get_srt_timestamp_from_ms(final_ms - self.start_time_offset_ms).split(',')[0]
+
+                            if target_end_ms is not None:
+                                print(f"\rStep 1/3: Processing video... Current: {target_end_str} / {target_end_str}, Frame: {expected_index}", end="")
+                                print("\nReached end time. Stopping.", flush=True)
+                            else:
+                                print(f"\rStep 1/3: Processing video... Current: {final_str} / {target_end_str}, Frame: {expected_index}", flush=True)
+
+                    success = True
+
+                except KeyboardInterrupt:
+                    raise
+
+                finally:
+                    is_aborting = not success or len(error_list) > 0
+
+                    if is_aborting:
+                        stop_event.set()
+                    else:
+                        drain_event.set()
+
+                    while not raw_queue.empty():
+                        try:
+                            raw_queue.get_nowait()
                         except queue.Empty:
                             break
 
-                producer.join()
-                for w in workers:
-                    w.join()
-                for w in writers:
-                    w.join()
+                    while not processed_queue.empty():
+                        try:
+                            processed_queue.get_nowait()
+                        except queue.Empty:
+                            break
 
-                if error_list:
-                    raise error_list[0]
+                    if is_aborting:
+                        while not write_queue.empty():
+                            try:
+                                write_queue.get_nowait()
+                            except queue.Empty:
+                                break
 
-            ocr_end = expected_index if expected_index is not None else 0
+                    producer.join()
+                    for w in workers:
+                        w.join()
+                    for w in writers:
+                        w.join()
 
-            if len(self.frame_timestamps) > 1:
-                min_idx = min(self.frame_timestamps.keys())
-                max_idx = max(self.frame_timestamps.keys())
-                if max_idx > min_idx:
-                    total_duration = self.frame_timestamps[max_idx] - self.frame_timestamps[min_idx]
-                    self.avg_frame_duration_ms = total_duration / (max_idx - min_idx)
+                    if error_list:
+                        raise error_list[0]
+
+                ocr_end = expected_index if expected_index is not None else 0
+
+                if len(self.frame_timestamps) > 1:
+                    min_idx = min(self.frame_timestamps.keys())
+                    max_idx = max(self.frame_timestamps.keys())
+                    if max_idx > min_idx:
+                        total_duration = self.frame_timestamps[max_idx] - self.frame_timestamps[min_idx]
+                        self.avg_frame_duration_ms = total_duration / (max_idx - min_idx)
 
             if det_counter == 0:
                 return
@@ -667,6 +775,67 @@ class Video:
                     if not zone_data:
                         continue
 
+                    if filter_mode == "typewriter":
+                        # Peak-State events already have exact [start_ms, end_ms] bounds;
+                        # only drop empty text detections and unpack surviving cells for Step 3 OCR.
+                        MAX_GRIDS_PER_CHUNK = 30
+                        surviving_entries: list[dict[str, Any]] = []
+
+                        for _, polys, _, m in zone_data:
+                            if not polys or len(polys) == 0:
+                                frames_deleted_count += 1
+                                frames_processed += 1
+                                if frames_processed >= next_print_target:
+                                    print(f"\rAnalyzing frame {frames_processed} of {total_stitched_frames}", end="", flush=True)
+                                    next_print_target = frames_processed + 15
+                                continue
+                            surviving_entries.append(m)
+
+                        peak_chunks: list[tuple[list[dict[str, Any]], set[str]]] = []
+                        cur_entries: list[dict[str, Any]] = []
+                        cur_grids: set[str] = set()
+                        for m in surviving_entries:
+                            g_file = m["grid_file"]
+                            if len(cur_grids | {g_file}) > MAX_GRIDS_PER_CHUNK and cur_entries:
+                                peak_chunks.append((cur_entries, cur_grids))
+                                cur_entries = []
+                                cur_grids = set()
+                            cur_entries.append(m)
+                            cur_grids.add(g_file)
+                        if cur_entries:
+                            peak_chunks.append((cur_entries, cur_grids))
+
+                        with concurrent.futures.ThreadPoolExecutor() as executor:
+                            for chunk_entries, chunk_grids in peak_chunks:
+                                loaded_grids: dict[str, Any] = {}
+                                for g_file, img_array in executor.map(utils.decode_jpeg_to_frame, chunk_grids):
+                                    loaded_grids[g_file] = img_array
+
+                                for m in chunk_entries:
+                                    event_idx = m["frame_idx"]
+                                    cell_img = loaded_grids[m["grid_file"]].crop_rect(
+                                        m["x"], m["y"], m["x"] + m["w"], m["y"] + m["h"]
+                                    )
+                                    surviving_frames_meta.add((event_idx, z_idx))
+
+                                    filename = f"rec_image_{rec_counter:0{FILENAME_ZERO_PADDING}d}_zone{z_idx}.jpg"
+                                    filepath = os.path.join(rec_images_dir, filename)
+                                    write_queue.put((filepath, cell_img.width, cell_img.height, [(cell_img, 0, 0)]))
+
+                                    rec_image_map[filename] = {
+                                        "frame_idx": event_idx,
+                                        "zone_idx": z_idx
+                                    }
+                                    rec_counter += 1
+                                    frames_processed += 1
+
+                                    if frames_processed >= next_print_target:
+                                        print(f"\rAnalyzing frame {frames_processed} of {total_stitched_frames}", end="", flush=True)
+                                        next_print_target = frames_processed + 15
+
+                                loaded_grids.clear()
+                        continue
+
                     groups: list[Any] = []
                     current_group: list[Any] = []
                     current_union_rects: list[list[float]] = []
@@ -734,7 +903,7 @@ class Video:
 
                     with concurrent.futures.ThreadPoolExecutor() as executor:
                         for chunk_groups, chunk_grids in chunks:
-                            loaded_grids: dict[str, Any] = {}
+                            loaded_grids = {}
 
                             for g_file, img_array in executor.map(utils.decode_jpeg_to_frame, chunk_grids):
                                 loaded_grids[g_file] = img_array
@@ -928,7 +1097,7 @@ class Video:
                 for word_pred in results:
                     ocr_outputs[coord_key].append([word_pred[0], word_pred[1]])
 
-            active_frame_coords = surviving_frames_meta | empty_frames_meta
+            active_frame_coords = surviving_frames_meta if filter_mode == "typewriter" else (surviving_frames_meta | empty_frames_meta)
 
             frame_predictions_dict: dict[int, dict[int, PredictedFrames]] = {0: {}, 1: {}}
 
@@ -936,27 +1105,46 @@ class Video:
                 ocr_result = ocr_outputs.get((frame_index, zone_index), [])
                 pred_data = [ocr_result] if ocr_result else [[]]
 
-                predicted_frame = PredictedFrames(ocr_engine, frame_index, pred_data, conf_threshold_ratio, zone_index, lang, normalize_to_simplified_chinese)
+                ev_start_ms: float | None = None
+                ev_end_ms: float | None = None
+                if filter_mode == "typewriter":
+                    ev_bounds = peak_event_times.get((frame_index, zone_index))
+                    if ev_bounds is not None:
+                        ev_start_ms, ev_end_ms = ev_bounds
+
+                predicted_frame = PredictedFrames(
+                    ocr_engine, frame_index, pred_data, conf_threshold_ratio, zone_index, lang,
+                    normalize_to_simplified_chinese, start_ms=ev_start_ms, end_ms=ev_end_ms
+                )
                 frame_predictions_dict[zone_index][frame_index] = predicted_frame
 
             frame_predictions_list: dict[int, list[PredictedFrames]] = {}
 
             for zone_idx in frame_predictions_dict:
-                frames = sorted(frame_predictions_dict[zone_idx].values(), key=lambda f: f.start_index)
+                if filter_mode == "typewriter":
+                    frames = sorted(
+                        frame_predictions_dict[zone_idx].values(),
+                        key=lambda f: f.start_ms if f.start_ms is not None else float(f.start_index),
+                    )
+                    if not frames:
+                        continue
+                    frame_predictions_list[zone_idx] = frames
+                else:
+                    frames = sorted(frame_predictions_dict[zone_idx].values(), key=lambda f: f.start_index)
 
-                if not frames:
-                    continue
+                    if not frames:
+                        continue
 
-                for i in range(len(frames) - 1):
-                    current_pred = frames[i]
-                    next_pred = frames[i + 1]
+                    for i in range(len(frames) - 1):
+                        current_pred = frames[i]
+                        next_pred = frames[i + 1]
 
-                    current_pred.end_index = next_pred.start_index - 1
+                        current_pred.end_index = next_pred.start_index - 1
 
-                if frames:
-                    frames[-1].end_index = ocr_end - 1
+                    if frames:
+                        frames[-1].end_index = ocr_end - 1
 
-                frame_predictions_list[zone_idx] = frames
+                    frame_predictions_list[zone_idx] = frames
 
             self.pred_frames_zone1 = frame_predictions_list.get(0, [])
             self.pred_frames_zone2 = frame_predictions_list.get(1, [])
@@ -992,7 +1180,10 @@ class Video:
             self.pred_subs = subs_zone2
         elif subs_zone1 and subs_zone2:
             if subtitle_alignments[0] != subtitle_alignments[1]:
-                self.pred_subs = sorted(subs_zone1 + subs_zone2, key=lambda s: s.index_start)
+                self.pred_subs = sorted(
+                    subs_zone1 + subs_zone2,
+                    key=lambda s: s.start_ms if s.start_ms is not None else float(s.index_start),
+                )
             else:
                 self.pred_subs = self._merge_dual_zone_subtitles(subs_zone1, subs_zone2, min_subtitle_duration_sec)
         else:
@@ -1016,6 +1207,30 @@ class Video:
         if post_processing:
             if lang in language_mapping:
                 language_model = wordninja.LanguageModel(language=language_mapping[lang])
+
+        if self.filter_mode == "typewriter":
+            peak_subs: list[PredictedSubtitle] = []
+            ordered_frames = sorted(
+                pred_frames,
+                key=lambda f: f.start_ms if f.start_ms is not None else float(f.start_index),
+            )
+            for frame in ordered_frames:
+                new_sub = PredictedSubtitle([frame], frame.zone_index, sim_threshold, lang, language_model)
+                if not new_sub.text:
+                    continue
+                new_sub.finalize_text(post_processing)
+
+                if peak_subs:
+                    last_sub = peak_subs[-1]
+                    if self._is_gap_mergeable(last_sub, new_sub, max_merge_gap_sec) and last_sub.text == new_sub.text:
+                        last_sub.frames.extend(new_sub.frames)
+                        last_sub.frames.sort(key=lambda f: f.start_ms if f.start_ms is not None else float(f.start_index))
+                        continue
+                peak_subs.append(new_sub)
+
+            return [
+                sub for sub in peak_subs if self._get_subtitle_duration_sec(sub) >= min_subtitle_duration_sec
+            ]
 
         subs: list[PredictedSubtitle] = []
         for frame in sorted(pred_frames, key=lambda f: f.start_index):
@@ -1058,11 +1273,57 @@ class Video:
         return cleaned_subs
 
     def _merge_dual_zone_subtitles(self, subs1: list[PredictedSubtitle], subs2: list[PredictedSubtitle], min_subtitle_duration_sec: float) -> list[PredictedSubtitle]:
+        all_input = subs1 + subs2
+        if not all_input:
+            return []
+
+        if all(s.has_explicit_ms for s in all_input):
+            zones_ms = [
+                sorted(subs1, key=lambda s: s.start_ms or 0.0),
+                sorted(subs2, key=lambda s: s.start_ms or 0.0),
+            ]
+            boundaries_ms = sorted(
+                {s.start_ms for s in all_input if s.start_ms is not None}
+                | {s.end_ms for s in all_input if s.end_ms is not None}
+            )
+            pointers_ms = [0, 0]
+            merged_ms_subs: list[PredictedSubtitle] = []
+
+            for seg_start_ms, seg_end_ms in zip(boundaries_ms, boundaries_ms[1:]):
+                if seg_end_ms <= seg_start_ms:
+                    continue
+                active_ms: list[PredictedSubtitle] = []
+
+                for z, zone_subs in enumerate(zones_ms):
+                    p = pointers_ms[z]
+                    while p < len(zone_subs) and (zone_subs[p].end_ms or 0.0) <= seg_start_ms:
+                        p += 1
+                    pointers_ms[z] = p
+
+                    if p < len(zone_subs) and (zone_subs[p].start_ms or 0.0) <= seg_start_ms:
+                        active_ms.append(zone_subs[p])
+
+                if not active_ms:
+                    continue
+
+                active_ms.sort(key=lambda s: self.validated_zones[s.zone_index]['midpoint_y'])
+
+                segment = copy.copy(active_ms[0])
+                segment_frame = copy.copy(active_ms[0].frames[0])
+                segment_frame.start_ms = seg_start_ms
+                segment_frame.end_ms = seg_end_ms
+                segment.frames = [segment_frame]
+                segment.text = '\n'.join(s.text for s in active_ms)
+
+                if self._get_subtitle_duration_sec(segment) < min_subtitle_duration_sec:
+                    continue
+
+                merged_ms_subs.append(segment)
+
+            return merged_ms_subs
+
         zones = [sorted(subs1, key=lambda s: s.index_start), sorted(subs2, key=lambda s: s.index_start)]
         all_subs = zones[0] + zones[1]
-
-        if not all_subs:
-            return []
 
         boundaries = sorted({s.index_start for s in all_subs} | {s.index_end + 1 for s in all_subs})
         pointers = [0, 0]
@@ -1106,6 +1367,12 @@ class Video:
         return start_time, end_time
 
     def _get_subtitle_ms_times(self, sub: PredictedSubtitle) -> tuple[float, float]:
+        if sub.has_explicit_ms:
+            assert sub.start_ms is not None and sub.end_ms is not None
+            corrected_start = max(0.0, sub.start_ms - self.start_time_offset_ms)
+            corrected_end = max(corrected_start, sub.end_ms - self.start_time_offset_ms)
+            return corrected_start, corrected_end
+
         start_time_ms = self.frame_timestamps.get(sub.index_start, 0)
         end_time_ms = self.frame_timestamps.get(sub.index_end + 1)
 

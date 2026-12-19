@@ -7,6 +7,7 @@
 # nuitka-project: --include-data-files=Installer/*.ico=VideOCR.ico
 # nuitka-project: --include-data-files=Installer/*.png=VideOCR.png
 # nuitka-project: --include-data-dir=languages=languages
+# nuitka-project: --include-module=videocr.peak_filter
 
 # Windows-specific metadata for the executable
 # nuitka-project-if: {OS} == "Windows":
@@ -43,6 +44,7 @@ from fractions import Fraction
 from typing import IO, Any, cast
 
 import av
+import cv2
 import psgdnd as dnd  # type: ignore
 import psutil  # type: ignore
 import PySimpleGUI as sg  # type: ignore
@@ -56,6 +58,16 @@ else:
     from plyer import notification  # type: ignore
 
 from _version import __version__
+
+_CLI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "CLI")
+if os.path.isdir(_CLI_DIR) and _CLI_DIR not in sys.path:
+    sys.path.insert(0, _CLI_DIR)
+
+from videocr.peak_filter import (  # noqa: E402
+    compute_mask_and_score,
+    extract_bgr_roi,
+    extract_luma_roi,
+)
 
 
 # -- Save errors to log file ---
@@ -232,6 +244,18 @@ DEFAULT_SSIM_THRESHOLD = 94
 DEFAULT_OCR_IMAGE_MAX_WIDTH = 720
 DEFAULT_FRAMES_TO_SKIP = 1
 DEFAULT_TIME_START = "0:00"
+DEFAULT_FILTER_MODE = "ssim"
+DEFAULT_PEAK_THRESH = 195
+DEFAULT_PEAK_MIN_MS = 150
+DEFAULT_PEAK_WORKERS = max(1, min(4, os.cpu_count() or 1))
+FILTER_MODES_LIST = [
+    ('filter_mode_ssim', 'ssim'),
+    ('filter_mode_typewriter', 'typewriter'),
+]
+FILTER_MODE_FALLBACKS = {
+    'filter_mode_ssim': 'Standard (SSIM)',
+    'filter_mode_typewriter': 'Typewriter & Fade (Peak-State)',
+}
 KEY_SEEK_STEP = 1
 CONFIG_FILE = get_config_file_path()
 CONFIG_SECTION = 'Settings'
@@ -550,6 +574,18 @@ def update_gui_text(window: sg.Window, is_paused: bool = False) -> None:
         '-LBL-SUB_LANG-': {'text': 'lbl_sub_lang'},
         '-LBL-SUB_POS-': {'text': 'lbl_sub_pos', 'tooltip': 'tip_sub_pos'},
         '-SUBTITLE_POS_COMBO-': {'tooltip': 'tip_sub_pos'},
+        '-LBL-FILTER_MODE-': {'text': 'lbl_filter_mode', 'tooltip': 'tip_filter_mode'},
+        '--filter_mode': {'tooltip': 'tip_filter_mode'},
+        '-LBL-PEAK_PREVIEW-': {'text': 'lbl_peak_preview'},
+        '-LBL-PEAK_THRESH-': {'text': 'lbl_peak_thresh', 'tooltip': 'tip_peak_thresh'},
+        '--peak_thresh': {'tooltip': 'tip_peak_thresh'},
+        '--peak_tophat': {'text': 'chk_peak_tophat', 'tooltip': 'tip_peak_tophat'},
+        '--peak_invert': {'text': 'chk_peak_invert', 'tooltip': 'tip_peak_invert'},
+        '--peak_skip_nonref': {'text': 'chk_peak_skip_nonref', 'tooltip': 'tip_peak_skip_nonref'},
+        '-LBL-PEAK_MIN_MS-': {'text': 'lbl_peak_min_ms', 'tooltip': 'tip_peak_min_ms'},
+        '--peak_min_ms': {'tooltip': 'tip_peak_min_ms'},
+        '-LBL-PEAK_WORKERS-': {'text': 'lbl_peak_workers', 'tooltip': 'tip_peak_workers'},
+        '--peak_workers': {'tooltip': 'tip_peak_workers'},
         '-BTN-HELP-': {'text': 'btn_how_to_use'},
         '-BTN-OCR-INFO-': {'text': 'btn_info'},
         '-LBL-SEEK-': {'text': 'lbl_seek'},
@@ -1001,6 +1037,150 @@ def update_subtitle_pos_combo(window: sg.Window, selected_internal_pos: str | No
     window['-SUBTITLE_POS_COMBO-'].update(value=display_pos, values=translated_pos_names, size=(38, 4))
 
 
+def get_internal_filter_mode(display_val: str | None) -> str:
+    """Maps a localized Filter Mode combo label back to its internal value ('ssim' or 'typewriter')."""
+    if display_val in ('ssim', 'typewriter'):
+        return display_val
+    display_to_internal = {
+        LANG.get(lang_key, FILTER_MODE_FALLBACKS[lang_key]): internal_val
+        for lang_key, internal_val in FILTER_MODES_LIST
+    }
+    return display_to_internal.get(display_val or '', DEFAULT_FILTER_MODE)
+
+
+def update_filter_mode_combo(window: sg.Window, selected_internal_mode: str | None = None) -> None:
+    """Updates the Filter Mode combo box with translated labels and selects the specified internal mode."""
+    mode_to_select = selected_internal_mode if selected_internal_mode in ('ssim', 'typewriter') else DEFAULT_FILTER_MODE
+    internal_to_display = {
+        internal_val: LANG.get(lang_key, FILTER_MODE_FALLBACKS[lang_key])
+        for lang_key, internal_val in FILTER_MODES_LIST
+    }
+    display_mode = internal_to_display.get(mode_to_select, internal_to_display[DEFAULT_FILTER_MODE])
+    translated_modes = [internal_to_display[internal_val] for _, internal_val in FILTER_MODES_LIST]
+    if '--filter_mode' in window.AllKeysDict:
+        window['--filter_mode'].update(value=display_mode, values=translated_modes, size=(38, 2))
+
+
+def update_peak_controls_visibility(window: sg.Window, values: dict[str, Any]) -> None:
+    """Shows or hides the Peak-State parameter panel and real-time mask preview bar."""
+    internal_mode = get_internal_filter_mode(values.get('--filter_mode'))
+    is_typewriter = internal_mode == 'typewriter'
+    if '-PEAK_PANEL-' in window.AllKeysDict:
+        window['-PEAK_PANEL-'].update(visible=is_typewriter)
+        with contextlib.suppress(Exception):
+            window['-TAB1_COL-'].contents_changed()
+
+
+_peak_roi_cache: dict[str, Any] = {'key': None, 'roi': None}
+
+
+def update_peak_mask_preview(window: sg.Window, values: dict[str, Any]) -> None:
+    """Renders the live B&W text mask preview bar and pixel count using cached frame ROI."""
+    if '-PEAK_MASK_PREVIEW-' not in window.AllKeysDict:
+        return
+    if get_internal_filter_mode(values.get('--filter_mode')) != 'typewriter':
+        return
+
+    frame = video_manager.last_frame
+    if frame is None or original_frame_width <= 0 or original_frame_height <= 0:
+        if '-PEAK_MASK_INFO-' in window.AllKeysDict:
+            window['-PEAK_MASK_INFO-'].update("0 px")
+        return
+
+    fw, fh = frame.width, frame.height
+    sx_disp = fw / float(original_frame_width)
+    sy_disp = fh / float(original_frame_height)
+    use_dual_zone = bool(values.get('--use_dual_zone', False))
+    use_fullframe = bool(values.get('--use_fullframe', False))
+    zone_text = LANG.get('crop_zone_text', "Zone")
+    zone_prefix = ""
+
+    x1, y1, x2, y2 = 0, (2 * fh) // 3, fw, fh
+
+    if getattr(window, 'start_point_img', None) is not None and getattr(window, 'end_point_img', None) is not None and resized_frame_width > 0 and resized_frame_height > 0:
+        p1, p2 = window.start_point_img, window.end_point_img
+        rx1, ry1 = min(p1[0], p2[0]), min(p1[1], p2[1])
+        rx2, ry2 = max(p1[0], p2[0]), max(p1[1], p2[1])
+        x1 = int(rx1 * fw / resized_frame_width)
+        y1 = int(ry1 * fh / resized_frame_height)
+        x2 = int(math.ceil(rx2 * fw / resized_frame_width))
+        y2 = int(math.ceil(ry2 * fh / resized_frame_height))
+        if use_dual_zone:
+            zone_prefix = f"{zone_text} {len(window.crop_boxes) + 1}: "
+    elif getattr(window, 'resize_state', None) is not None and resized_frame_width > 0 and resized_frame_height > 0:
+        idx = int(window.resize_state['idx'])
+        window.active_preview_zone = idx
+        p1, p2 = window.crop_boxes[idx]['img_points']
+        rx1, ry1 = min(p1[0], p2[0]), min(p1[1], p2[1])
+        rx2, ry2 = max(p1[0], p2[0]), max(p1[1], p2[1])
+        x1 = int(rx1 * fw / resized_frame_width)
+        y1 = int(ry1 * fh / resized_frame_height)
+        x2 = int(math.ceil(rx2 * fw / resized_frame_width))
+        y2 = int(math.ceil(ry2 * fh / resized_frame_height))
+        if use_dual_zone or len(window.crop_boxes) > 1:
+            zone_prefix = f"{zone_text} {idx + 1}: "
+    elif use_fullframe:
+        x1, y1, x2, y2 = 0, 0, fw, fh
+    elif getattr(window, 'crop_boxes', None):
+        idx = min(int(getattr(window, 'active_preview_zone', 0)), len(window.crop_boxes) - 1)
+        c = window.crop_boxes[idx]['coords']
+        x1 = int(c['crop_x'] * sx_disp)
+        y1 = int(c['crop_y'] * sy_disp)
+        x2 = int(math.ceil((c['crop_x'] + c['crop_width']) * sx_disp))
+        y2 = int(math.ceil((c['crop_y'] + c['crop_height']) * sy_disp))
+        if use_dual_zone or len(window.crop_boxes) > 1:
+            zone_prefix = f"{zone_text} {idx + 1}: "
+
+    x1 = max(0, min(fw - 1, x1))
+    y1 = max(0, min(fh - 1, y1))
+    x2 = max(x1, min(fw, x2))
+    y2 = max(y1, min(fh, y2))
+
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        if '-PEAK_MASK_INFO-' in window.AllKeysDict:
+            window['-PEAK_MASK_INFO-'].update(f"{zone_prefix}0 px")
+        return
+
+    try:
+        peak_thresh = max(0, min(255, int(float(values.get('--peak_thresh', DEFAULT_PEAK_THRESH)))))
+    except (ValueError, TypeError):
+        peak_thresh = DEFAULT_PEAK_THRESH
+    peak_invert = bool(values.get('--peak_invert', False))
+    peak_tophat = bool(values.get('--peak_tophat', False))
+
+    cache_key = (id(frame), x1, y1, x2, y2, peak_tophat)
+    if _peak_roi_cache['key'] == cache_key and _peak_roi_cache['roi'] is not None:
+        roi = _peak_roi_cache['roi']
+    else:
+        roi = extract_bgr_roi(frame, x1, y1, x2, y2) if peak_tophat else extract_luma_roi(frame, x1, y1, x2, y2)
+        _peak_roi_cache['key'] = cache_key
+        _peak_roi_cache['roi'] = roi
+
+    mask, px, _ = compute_mask_and_score(
+        roi,
+        bright_thresh=peak_thresh,
+        invert=peak_invert,
+        use_tophat=peak_tophat,
+        vid_w=original_frame_width,
+    )
+
+    eff_scale = gui_scale_multiplier if gui_scale_multiplier is not None else 1.0
+    max_w = max(120, graph_size[0])
+    max_h = max(48, int(68 * eff_scale))
+    mh, mw = mask.shape[:2]
+    scale = min(max_w / float(mw), max_h / float(mh))
+    disp_w = max(2, int(round(mw * scale)))
+    disp_h = max(2, int(round(mh * scale)))
+
+    resized_mask = cv2.resize(mask, (disp_w, disp_h), interpolation=cv2.INTER_NEAREST)
+    rgb_mask = cv2.cvtColor(resized_mask, cv2.COLOR_GRAY2RGB)
+    ppm_bytes = f"P6\n{disp_w} {disp_h}\n255\n".encode('ascii') + rgb_mask.tobytes()
+
+    window['-PEAK_MASK_PREVIEW-'].update(data=ppm_bytes)
+    if '-PEAK_MASK_INFO-' in window.AllKeysDict:
+        window['-PEAK_MASK_INFO-'].update(f"{zone_prefix}{px} px")
+
+
 def get_alignment_index(key: str) -> int:
     """Returns the index for a given alignment key"""
     return next((i for i, (_, v) in enumerate(SUBTITLE_ALIGNMENT_LIST) if v == key), 0)
@@ -1086,6 +1266,13 @@ def get_default_settings() -> dict[str, Any]:
     '--max_merge_gap': str(DEFAULT_MAX_MERGE_GAP),
     '--brightness_threshold': '',
     '--ssim_threshold': str(DEFAULT_SSIM_THRESHOLD),
+    '--filter_mode': DEFAULT_FILTER_MODE,
+    '--peak_thresh': DEFAULT_PEAK_THRESH,
+    '--peak_invert': False,
+    '--peak_tophat': False,
+    '--peak_min_ms': str(DEFAULT_PEAK_MIN_MS),
+    '--peak_workers': str(DEFAULT_PEAK_WORKERS),
+    '--peak_skip_nonref': True,
     '--ocr_image_max_width': str(DEFAULT_OCR_IMAGE_MAX_WIDTH),
     '--disable_stitching': False,
     '--frames_to_skip': str(DEFAULT_FRAMES_TO_SKIP),
@@ -1117,7 +1304,9 @@ def get_default_settings() -> dict[str, Any]:
 # --- "Reset to Default" groupings ---
 OCR_SETTINGS_RESET_KEYS = [
     '--time_start', '--time_end', '--conf_threshold', '--sim_threshold', '--max_merge_gap',
-    '--brightness_threshold', '--ssim_threshold', '--ocr_image_max_width', '--disable_stitching',
+    '--brightness_threshold', '--ssim_threshold', '--filter_mode', '--peak_thresh',
+    '--peak_invert', '--peak_tophat', '--peak_min_ms', '--peak_workers', '--peak_skip_nonref',
+    '--ocr_image_max_width', '--disable_stitching',
     '--frames_to_skip', '--min_subtitle_duration', '--use_gpu', '--use_fullframe', '--use_dual_zone',
     'enable_subtitle_alignment', '--subtitle_alignment', '--subtitle_alignment2', '--use_angle_cls',
     '--post_processing', '--normalize_to_simplified_chinese', '--use_server_model',
@@ -1154,10 +1343,13 @@ def apply_ui_language_change(window: sg.Window, selected_native_name: str) -> No
     pos_display_to_internal_map = {LANG.get(lang_key, lang_key): internal_val for lang_key, internal_val in SUBTITLE_POSITIONS_LIST}
     saved_internal_pos = pos_display_to_internal_map.get(selected_pos_display_name, DEFAULT_INTERNAL_SUBTITLE_POSITION)
 
+    saved_internal_filter_mode = get_internal_filter_mode(window['--filter_mode'].Widget.get()) if '--filter_mode' in window.AllKeysDict else DEFAULT_FILTER_MODE
+
     load_language(lang_code)
     update_gui_text(window, is_paused=was_paused)
 
     update_subtitle_pos_combo(window, saved_internal_pos)
+    update_filter_mode_combo(window, saved_internal_filter_mode)
 
     if video_path:
         update_time_display(window, current_time_ms, video_duration_ms)
@@ -1227,6 +1419,9 @@ def reset_settings_to_default(window: sg.Window, keys: list[str]) -> bool:
         if key in ('--subtitle_alignment', '--subtitle_alignment2'):
             continue
 
+        elif key == '--filter_mode':
+            update_filter_mode_combo(window, defaults['--filter_mode'])
+
         elif key == 'gui_scaling':
             internal_to_display_map = {internal_val: LANG.get(lang_key, internal_val) for lang_key, internal_val in GUI_SCALING_LIST}
             display_val = internal_to_display_map.get(defaults['gui_scaling'], defaults['gui_scaling'])
@@ -1249,11 +1444,15 @@ def reset_settings_to_default(window: sg.Window, keys: list[str]) -> bool:
     current_values = window.read(timeout=0)[1]
     update_alignment_controls(window, current_values)
     update_ocr_images_controls(window, current_values)
+    update_peak_controls_visibility(window, current_values)
     save_settings(window, current_values)
 
     if '--brightness_threshold' in keys:
         brightness_last_event_time = time.time()
         pending_brightness_update = True
+
+    if any(k in keys for k in ('--filter_mode', '--peak_thresh', '--peak_invert', '--peak_tophat')):
+        update_peak_mask_preview(window, current_values)
 
     return pending_scaling_display is not None and apply_gui_scaling_change(window, pending_scaling_display)
 
@@ -1269,6 +1468,12 @@ def save_settings(window: sg.Window, values: dict[str, Any]) -> None:
     selected_display_name = values.get('-SUBTITLE_POS_COMBO-', "")
     internal_pos_value = display_name_to_internal_map.get(selected_display_name, DEFAULT_INTERNAL_SUBTITLE_POSITION)
     settings_to_save['-SUBTITLE_POS_COMBO-'] = internal_pos_value
+
+    settings_to_save['--filter_mode'] = get_internal_filter_mode(values.get('--filter_mode'))
+    raw_pt = settings_to_save.get('--peak_thresh')
+    if raw_pt is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            settings_to_save['--peak_thresh'] = int(float(raw_pt))
 
     current_idx = window['-POST_ACTION-'].Widget.current()
     settings_to_save['-POST_ACTION-'] = current_idx
@@ -1332,6 +1537,9 @@ def load_settings(window: sg.Window) -> None:
                 saved_internal_pos = config.get(CONFIG_SECTION, '-SUBTITLE_POS_COMBO-', fallback=DEFAULT_INTERNAL_SUBTITLE_POSITION)
                 update_subtitle_pos_combo(window, saved_internal_pos)
 
+                saved_filter_mode = config.get(CONFIG_SECTION, '--filter_mode', fallback=DEFAULT_FILTER_MODE)
+                update_filter_mode_combo(window, saved_filter_mode)
+
                 saved_idx = config.getint(CONFIG_SECTION, '-POST_ACTION-', fallback=0)
                 update_post_action_combo(window, saved_idx)
 
@@ -1361,6 +1569,12 @@ def load_settings(window: sg.Window) -> None:
                     ('--max_merge_gap', 'input'),
                     ('--brightness_threshold', 'input'),
                     ('--ssim_threshold', 'input'),
+                    ('--peak_thresh', 'slider'),
+                    ('--peak_invert', 'checkbox'),
+                    ('--peak_tophat', 'checkbox'),
+                    ('--peak_min_ms', 'input'),
+                    ('--peak_workers', 'input'),
+                    ('--peak_skip_nonref', 'checkbox'),
                     ('--ocr_image_max_width', 'input'),
                     ('--disable_stitching', 'checkbox'),
                     ('--frames_to_skip', 'input'),
@@ -1390,6 +1604,8 @@ def load_settings(window: sg.Window) -> None:
                             value: Any = None
                             if elem_type == 'checkbox':
                                 value = config.getboolean(CONFIG_SECTION, key)
+                            elif elem_type == 'slider':
+                                value = int(float(config.get(CONFIG_SECTION, key)))
                             elif elem_type == 'combo_lang':
                                 value_str = config.get(CONFIG_SECTION, key)
                                 if value_str in active_lang_list:
@@ -1415,6 +1631,7 @@ def load_settings(window: sg.Window) -> None:
             current_gui_values = window.read(timeout=0)[1]
             update_alignment_controls(window, current_gui_values)
             update_ocr_images_controls(window, current_gui_values)
+            update_peak_controls_visibility(window, current_gui_values)
             save_settings(window, current_gui_values)
 
         except configparser.Error as e:
@@ -1428,6 +1645,7 @@ def load_settings(window: sg.Window) -> None:
         window['-UI_LANG_COMBO-'].update(value='English')
 
         update_subtitle_pos_combo(window)
+        update_filter_mode_combo(window)
         update_post_action_combo(window)
         update_alignment_combos(window)
         update_gui_scaling_combo(window)
@@ -1876,7 +2094,9 @@ def get_processing_args(values: dict[str, Any], window: sg.Window) -> tuple[dict
     if use_dual_zone and len(window.crop_boxes) != 2:
         errors.append(LANG.get('val_err_dual_zone', "Dual Zone OCR is enabled, but 2 crop boxes have not been selected."))
 
-    numeric_params = {
+    filter_mode = get_internal_filter_mode(values.get('--filter_mode'))
+
+    numeric_params: dict[str, tuple[type[int] | type[float], int | float | None, int | float | None, str]] = {
         '--conf_threshold': (int, 0, 100, "Confidence Threshold"),
         '--sim_threshold': (int, 0, 100, "Similarity Threshold"),
         '--brightness_threshold': (int, 0, 255, "Brightness Threshold"),
@@ -1886,9 +2106,12 @@ def get_processing_args(values: dict[str, Any], window: sg.Window) -> tuple[dict
         '--max_merge_gap': (float, 0.0, None, "Max Merge Gap"),
         '--min_subtitle_duration': (float, 0.0, None, "Minimum Subtitle Duration"),
     }
+    if filter_mode == 'typewriter':
+        numeric_params['--peak_min_ms'] = (int, 1, None, "Min Duration (ms)")
+        numeric_params['--peak_workers'] = (int, 0, None, "Workers")
 
     for key, (cast_type, min_val, max_val, name) in numeric_params.items():
-        value_str = values.get(key, '').strip()
+        value_str = str(values.get(key, '')).strip()
 
         if not value_str:
             continue
@@ -1935,14 +2158,38 @@ def get_processing_args(values: dict[str, Any], window: sg.Window) -> tuple[dict
     if pos_value:
         args['subtitle_position'] = pos_value
 
+    ignored_gui_keys = {
+        '--keyboard_seek_step', '--default_output_dir', '--save_in_video_dir', '--send_notification',
+        '--save_crop_box', '--check_for_updates', '--language', '--use_dual_zone',
+        '--subtitle_alignment', '--subtitle_alignment2', '--filter_mode',
+        '--peak_thresh', '--peak_invert', '--peak_tophat', '--peak_min_ms',
+        '--peak_workers', '--peak_skip_nonref',
+    }
     for key in values:
-        if key.startswith('--') and key not in ['--keyboard_seek_step', '--default_output_dir', '--save_in_video_dir', '--send_notification', '--save_crop_box', '--check_for_updates', '--language', '--use_dual_zone', '--subtitle_alignment', '--subtitle_alignment2']:
+        if key.startswith('--') and key not in ignored_gui_keys:
             stripped_key = key.lstrip('-')
-            value = values.get(key)
-            if isinstance(value, bool):
-                args[stripped_key] = value
-            elif value is not None and str(value).strip() != '':
-                args[stripped_key] = str(value).strip()
+            raw_val = values.get(key)
+            if isinstance(raw_val, bool):
+                args[stripped_key] = raw_val
+            elif raw_val is not None and str(raw_val).strip() != '':
+                args[stripped_key] = str(raw_val).strip()
+
+    if filter_mode == 'typewriter':
+        args['filter_mode'] = 'typewriter'
+        raw_peak_thresh = values.get('--peak_thresh', DEFAULT_PEAK_THRESH)
+        try:
+            args['peak_thresh'] = str(max(0, min(255, int(float(raw_peak_thresh)))))
+        except (ValueError, TypeError):
+            args['peak_thresh'] = str(DEFAULT_PEAK_THRESH)
+        args['peak_invert'] = bool(values.get('--peak_invert', False))
+        args['peak_tophat'] = bool(values.get('--peak_tophat', False))
+        peak_min_ms_str = str(values.get('--peak_min_ms', DEFAULT_PEAK_MIN_MS)).strip()
+        if peak_min_ms_str:
+            args['peak_min_ms'] = peak_min_ms_str
+        peak_workers_str = str(values.get('--peak_workers', DEFAULT_PEAK_WORKERS)).strip()
+        if peak_workers_str:
+            args['peak_workers'] = peak_workers_str
+        args['peak_skip_nonref'] = bool(values.get('--peak_skip_nonref', True))
 
     # Conditionally add subtitle alignment args if the feature is enabled
     if values.get('enable_subtitle_alignment'):
@@ -2553,6 +2800,8 @@ tab1_content = [
             sg.Combo(paddle_display_names, default_value=DEFAULT_SUBTITLE_LANGUAGE, key="-LANG_COMBO-", size=(38, 1), readonly=True, enable_events=True, expand_x=True), VerticalStrut()],
             [sg.Text("Subtitle Position:", size=(17, 1), key='-LBL-SUB_POS-'),
             sg.Combo([], key="-SUBTITLE_POS_COMBO-", size=(38, 4), readonly=True, enable_events=True, expand_x=True), VerticalStrut()],
+            [sg.Text("Filter Mode:", size=(17, 1), key='-LBL-FILTER_MODE-'),
+            sg.Combo([], key="--filter_mode", size=(38, 2), readonly=True, enable_events=True, expand_x=True, right_click_menu=make_reset_menu("--filter_mode")), VerticalStrut()],
         ], pad=(0, None)),
         sg.Column([
             [sg.Button("Open File...", key="-BTN-OPEN-FILE-"), sg.Button("Open Folder...", key="-BTN-OPEN-FOLDER-")],
@@ -2560,6 +2809,7 @@ tab1_content = [
             [sg.Button("Info", key="-BTN-OCR-INFO-")],
             [VerticalStrut()],
             [sg.Push(), sg.Button("How to Use", key="-BTN-HELP-")],
+            [VerticalStrut()],
         ], pad=(0, None), expand_x=True)
     ],
     [sg.Graph(canvas_size=graph_size, graph_bottom_left=(0, graph_size[1]), graph_top_right=(graph_size[0], 0),
@@ -2570,6 +2820,19 @@ tab1_content = [
         sg.Text("Time: -/-", key="-TIME_TEXT-")
     ],
     [sg.Text("Crop Box (X, Y, W, H):", key='-LBL-CROP_BOX-'), sg.Text("Not Set", key="-CROP_COORDS-", size=(45, 1), expand_x=True)],
+    [sg.pin(sg.Column([
+        [sg.Text("Mask Preview:", key='-LBL-PEAK_PREVIEW-'), sg.Push(), sg.Text("0 px", key='-PEAK_MASK_INFO-', size=(22, 1), justification='right')],
+        [sg.Image(key='-PEAK_MASK_PREVIEW-', background_color='black')],
+        [sg.Text("Text Brightness:", key='-LBL-PEAK_THRESH-'),
+         sg.Slider(range=(20, 250), default_value=DEFAULT_PEAK_THRESH, resolution=1, orientation='h', size=(30, 14), expand_x=True, enable_events=True, key='--peak_thresh', right_click_menu=make_reset_menu('--peak_thresh'))],
+        [sg.Checkbox("Top-Hat (Anti-Glare)", default=False, key="--peak_tophat", enable_events=True, right_click_menu=make_reset_menu("--peak_tophat")),
+         sg.Checkbox("Invert (Dark Text)", default=False, key="--peak_invert", enable_events=True, right_click_menu=make_reset_menu("--peak_invert")),
+         sg.Checkbox("Skip B-Frames", default=True, key="--peak_skip_nonref", enable_events=True, right_click_menu=make_reset_menu("--peak_skip_nonref"))],
+        [sg.Text("Min Duration (ms):", key='-LBL-PEAK_MIN_MS-'),
+         sg.Input(str(DEFAULT_PEAK_MIN_MS), key="--peak_min_ms", size=(8, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_min_ms")),
+         sg.Text("Workers:", key='-LBL-PEAK_WORKERS-', pad=((14, 4), 0)),
+         sg.Input(str(DEFAULT_PEAK_WORKERS), key="--peak_workers", size=(6, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_workers"))],
+    ], key='-PEAK_PANEL-', visible=False, expand_x=True, pad=(0, (4, 6))))],
     [sg.Button("Run", key="-BTN-RUN-", right_click_menu=make_copy_command_menu()),
      sg.Button("Pause", key="-BTN-PAUSE-", disabled=True),
      sg.Button("Cancel", key="-BTN-CANCEL-", disabled=True),
@@ -2883,6 +3146,7 @@ def reset_crop_state() -> None:
     window.start_point_img = None
     window.end_point_img = None
     window.crop_boxes = []
+    window.active_preview_zone = 0
     window.resize_state = None
     window.hover_state = None
     crop_not_set_text = LANG.get('crop_not_set', "Not Set")
@@ -3078,6 +3342,12 @@ KEYS_TO_AUTOSAVE = [
     '--max_merge_gap',
     '--brightness_threshold',
     '--ssim_threshold',
+    '--filter_mode',
+    '--peak_invert',
+    '--peak_tophat',
+    '--peak_min_ms',
+    '--peak_workers',
+    '--peak_skip_nonref',
     '--ocr_image_max_width',
     '--disable_stitching',
     '--frames_to_skip',
@@ -3109,6 +3379,8 @@ window.is_drawing = False
 
 brightness_last_event_time = 0.0
 pending_brightness_update = False
+peak_thresh_last_event_time = 0.0
+pending_peak_thresh_save = False
 
 # --- Event Loop ---
 while True:
@@ -3203,6 +3475,17 @@ while True:
                 image_offset_x, image_offset_y = off_x, off_y
                 redraw_canvas_and_boxes()
 
+    if pending_peak_thresh_save and (time.time() - peak_thresh_last_event_time > 0.35):
+        pending_peak_thresh_save = False
+        if values is not None:
+            save_settings(window, values)
+
+    # Instant in-memory mask preview on slider drag without blocking on disk writes
+    if event == '--peak_thresh' and values is not None:
+        update_peak_mask_preview(window, values)
+        peak_thresh_last_event_time = time.time()
+        pending_peak_thresh_save = True
+
     # --- Save settings ---
     if event in KEYS_TO_AUTOSAVE:
         if values is not None:
@@ -3211,6 +3494,13 @@ while True:
         if event == '--brightness_threshold':
             brightness_last_event_time = time.time()
             pending_brightness_update = True
+
+        if event == '--filter_mode':
+            update_peak_controls_visibility(window, values)
+            update_peak_mask_preview(window, values)
+
+        if event in ('--peak_invert', '--peak_tophat'):
+            update_peak_mask_preview(window, values)
 
         if event in ('enable_subtitle_alignment', '--use_dual_zone'):
             update_alignment_controls(window, values)
@@ -3223,6 +3513,7 @@ while True:
             if video_path and current_image_bytes:
                 graph.erase()
                 graph.draw_image(data=current_image_bytes, location=(image_offset_x, image_offset_y))
+            update_peak_mask_preview(window, values)
             save_settings(window, values)
 
         # --- Handle possible output path change ---
@@ -3594,6 +3885,8 @@ while True:
                         window['-CROP_COORDS-'].update(coord_text)
                         window["-BTN-CLEAR_CROP-"].update(disabled=False)
 
+                update_peak_mask_preview(window, values)
+
         else:
             popup_title = LANG.get('error_invalid_video_title', "Invalid or Empty Video File")
             popup_msg = LANG.get('error_invalid_video_msg', "Could not load video, video has no frames, or FPS is zero:\n{}")
@@ -3615,6 +3908,7 @@ while True:
 
                 redraw_canvas_and_boxes()
                 update_time_display(window, current_time_ms, video_duration_ms)
+                update_peak_mask_preview(window, values)
 
     # --- Handle Keyboard Arrow Keys (Bound to Graph) ---
     elif event in ('-GRAPH-<Left>', '-GRAPH-<Right>'):
@@ -3662,8 +3956,10 @@ while True:
         if window.start_point_img is None and window.resize_state is None:
             if window.hover_state:
                 window.resize_state = window.hover_state.copy()
+                window.active_preview_zone = window.resize_state['idx']
                 window.resize_state['last_x'] = img_x
                 window.resize_state['last_y'] = img_y
+                update_peak_mask_preview(window, values)
             else:
                 max_boxes = 2 if values.get('--use_dual_zone') else 1
                 if len(window.crop_boxes) >= max_boxes:
@@ -3717,6 +4013,7 @@ while True:
 
             box['img_points'] = ((x1, y1), (x2, y2))
             redraw_boxes()
+            update_peak_mask_preview(window, values)
 
         # Drawing
         else:
@@ -3725,6 +4022,7 @@ while True:
 
             window.end_point_img = (img_x_c, img_y_c)
             redraw_boxes()
+            update_peak_mask_preview(window, values)
 
     # --- Graph Interaction Release ---
     elif event == "-GRAPH-+UP":
@@ -3748,6 +4046,7 @@ while True:
 
             box['coords'] = {'crop_x': crop_x, 'crop_y': crop_y, 'crop_width': crop_w, 'crop_height': crop_h}
             box['img_points'] = ((rect_x1_img, rect_y1_img), (rect_x2_img, rect_y2_img))
+            window.active_preview_zone = idx
 
             window.resize_state = None
             redraw_canvas_and_boxes()
@@ -3763,6 +4062,7 @@ while True:
                 coord_text = "  |  ".join(coords_str_parts)
 
             window['-CROP_COORDS-'].update(coord_text)
+            update_peak_mask_preview(window, values)
             save_settings(window, values)
 
         # Finish Drawing
@@ -3770,6 +4070,7 @@ while True:
             if window.end_point_img is None:
                 window.start_point_img = None
                 redraw_canvas_and_boxes()
+                update_peak_mask_preview(window, values)
                 continue
 
             rect_x1_img = min(window.start_point_img[0], window.end_point_img[0])
@@ -3783,6 +4084,7 @@ while True:
             min_draw_size = 7
             if (rect_x2_img - rect_x1_img) < min_draw_size or (rect_y2_img - rect_y1_img) < min_draw_size:
                 redraw_canvas_and_boxes()
+                update_peak_mask_preview(window, values)
                 save_settings(window, values)
                 continue
 
@@ -3796,6 +4098,7 @@ while True:
                 'img_points': ((rect_x1_img, rect_y1_img), (rect_x2_img, rect_y2_img))
             }
             window.crop_boxes.append(new_box)
+            window.active_preview_zone = len(window.crop_boxes) - 1
 
             redraw_canvas_and_boxes()
 
@@ -3811,6 +4114,7 @@ while True:
 
             window['-CROP_COORDS-'].update(coord_text)
             window["-BTN-CLEAR_CROP-"].update(disabled=False)
+            update_peak_mask_preview(window, values)
 
             save_settings(window, values)
 
@@ -4262,11 +4566,17 @@ while True:
 
                 # Restore remaining simple arguments
                 for arg_key, arg_val in args.items():
-                    if arg_key in ('ocr_engine', 'lang', 'subtitle_alignment', 'subtitle_alignment2'):
+                    if arg_key in ('ocr_engine', 'lang', 'subtitle_alignment', 'subtitle_alignment2', 'filter_mode'):
                         continue
                     gui_key = f"--{arg_key}"
                     if gui_key in window.AllKeysDict:
-                        window[gui_key].update(arg_val)
+                        if arg_key == 'peak_thresh':
+                            with contextlib.suppress(ValueError, TypeError):
+                                window[gui_key].update(int(float(arg_val)))
+                        else:
+                            window[gui_key].update(arg_val)
+
+                update_filter_mode_combo(window, args.get('filter_mode', DEFAULT_FILTER_MODE))
 
                 # Restore subtitle alignment
                 saved_align1 = args.get('subtitle_alignment', DEFAULT_SUBTITLE_ALIGNMENT)
@@ -4277,6 +4587,7 @@ while True:
                 current_gui_values = window.read(timeout=0)[1]
                 update_alignment_controls(window, current_gui_values)
                 update_ocr_images_controls(window, current_gui_values)
+                update_peak_controls_visibility(window, current_gui_values)
 
                 new_boxes: list[dict[str, Any]] = []
 
@@ -4307,7 +4618,9 @@ while True:
                     ))
 
                 window.crop_boxes = new_boxes
+                window.active_preview_zone = 0
                 redraw_canvas_and_boxes()
+                update_peak_mask_preview(window, current_gui_values)
 
                 if not new_boxes:
                     window['-CROP_COORDS-'].update("Not Set")
@@ -4334,6 +4647,7 @@ while True:
         if video_path and current_image_bytes:
             graph.erase()
             graph.draw_image(data=current_image_bytes, location=(image_offset_x, image_offset_y))
+        update_peak_mask_preview(window, values)
         save_settings(window, values)
 
     # --- Cancel Button Clicked ---

@@ -25,13 +25,18 @@ class PredictedFrames:
     lines: list[list[PredictedText]]
     confidence: float  # total confidence of all words
     text: str
+    start_ms: float | None
+    end_ms: float | None
     _converter = OpenCC('t2s')
 
     def __init__(self, ocr_engine: str, index: int, pred_data: list[list[Any]], conf_threshold: float,
-                 zone_index: int, lang: str, normalize_to_simplified_chinese: bool) -> None:
+                 zone_index: int, lang: str, normalize_to_simplified_chinese: bool,
+                 start_ms: float | None = None, end_ms: float | None = None) -> None:
         self.start_index = index
         self.end_index = index
         self.zone_index = zone_index
+        self.start_ms = start_ms
+        self.end_ms = end_ms
         self.lines: list[list[PredictedText]] = []
 
         all_words: list[PredictedText] = []
@@ -94,7 +99,7 @@ class PredictedSubtitle:
 
     def __init__(self, frames: list[PredictedFrames], zone_index: int, sim_threshold: int, lang: str, language_model: wordninja.LanguageModel | None):
         self.frames = [f for f in frames if f.confidence > 0]
-        self.frames.sort(key=lambda frame: frame.start_index)
+        self.frames.sort(key=lambda frame: frame.start_ms if frame.start_ms is not None else float(frame.start_index))
         self.zone_index = zone_index
         self.sim_threshold = sim_threshold
         self.lang = lang
@@ -104,6 +109,24 @@ class PredictedSubtitle:
             self.text = max(self.frames, key=lambda f: f.confidence).text
         else:
             self.text = ''
+
+    @property
+    def has_explicit_ms(self) -> bool:
+        return bool(self.frames) and all(f.start_ms is not None and f.end_ms is not None for f in self.frames)
+
+    @property
+    def start_ms(self) -> float | None:
+        if not self.has_explicit_ms:
+            return None
+        vals = [f.start_ms for f in self.frames if f.start_ms is not None]
+        return min(vals) if vals else None
+
+    @property
+    def end_ms(self) -> float | None:
+        if not self.has_explicit_ms:
+            return None
+        vals = [f.end_ms for f in self.frames if f.end_ms is not None]
+        return max(vals) if vals else None
 
     @property
     def index_start(self) -> int:

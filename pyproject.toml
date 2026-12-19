@@ -22,7 +22,9 @@ dependencies = [
     "av",
     "cpuid",
     "Fast-SSIM",
+    "numpy",
     "opencc",
+    "opencv-python-headless",
     "psutil",
     "PySimpleGUI",
     "psgdnd",
@@ -43,6 +45,7 @@ dependencies = [
 dev = [
     "mypy",
     "pre-commit",
+    "pytest",
     "ruff",
 ]
 build = [
@@ -63,6 +66,7 @@ Issues = "https://github.com/timminator/VideOCR/issues"
 
 [tool.mypy]
 strict = true
+mypy_path = "CLI"
 exclude = [
     "VideOCR\\.build",
     "CLI/videocr_cli\\.build"

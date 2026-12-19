@@ -117,11 +117,11 @@ def check_7zip() -> None:
     print("7-Zip found.")
 
 
-def run_command(command: list[str], cwd: str | Path | None = None) -> None:
+def run_command(command: list[str], cwd: str | Path | None = None, env: dict[str, str] | None = None) -> None:
     """Runs a command in the shell, streams its output, and exits if it fails."""
     try:
         print(f"\nRunning command: {' '.join(command)}" + (f" in '{cwd}'" if cwd else ""))
-        subprocess.run(command, check=True, cwd=cwd)
+        subprocess.run(command, check=True, cwd=cwd, env=env)
     except subprocess.CalledProcessError as e:
         print(f"\nERROR: Command failed with exit code {e.returncode}")
         sys.exit(1)
@@ -509,7 +509,11 @@ def main() -> None:
         gui_dist_folder = Path("VideOCR.dist")
         if gui_dist_folder.exists():
             shutil.rmtree(gui_dist_folder)
-        run_command([sys.executable, "-m", "nuitka", gui_script])
+        gui_env = os.environ.copy()
+        cli_abs = str(Path("CLI").resolve())
+        existing_pythonpath = gui_env.get("PYTHONPATH", "")
+        gui_env["PYTHONPATH"] = f"{cli_abs}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else cli_abs
+        run_command([sys.executable, "-m", "nuitka", gui_script], env=gui_env)
         if not gui_dist_folder.is_dir():
             print(f"ERROR: Nuitka failed to create the GUI dist folder: {gui_dist_folder}")
             sys.exit(1)
