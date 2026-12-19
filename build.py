@@ -49,10 +49,15 @@ CHROME_LENS_URLS: dict[str, str] = {
 
 
 # --- Helper Functions ---
+def _github_api_headers() -> dict[str, str]:
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def get_latest_paddle_version() -> str:
     """Fetches the latest version tag for PaddleOCR."""
     url = "https://api.github.com/repos/timminator/PaddleOCR-Standalone/releases/latest"
-    r = requests.get(url, timeout=15)
+    r = requests.get(url, headers=_github_api_headers(), timeout=15)
     r.raise_for_status()
 
     tag = str(r.json()["tag_name"])
@@ -62,7 +67,7 @@ def get_latest_paddle_version() -> str:
 def get_latest_chrome_lens_version() -> str:
     """Fetches the latest version tag for Chrome-Lens-OCR."""
     url = "https://api.github.com/repos/timminator/Chrome-Lens-OCR/releases/latest"
-    r = requests.get(url, timeout=15)
+    r = requests.get(url, headers=_github_api_headers(), timeout=15)
     r.raise_for_status()
 
     tag = str(r.json()["tag_name"])
@@ -513,7 +518,7 @@ def main() -> None:
         cli_abs = str(Path("CLI").resolve())
         existing_pythonpath = gui_env.get("PYTHONPATH", "")
         gui_env["PYTHONPATH"] = f"{cli_abs}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else cli_abs
-        run_command([sys.executable, "-m", "nuitka", gui_script], env=gui_env)
+        run_command([sys.executable, "-m", "nuitka", "--assume-yes-for-downloads", gui_script], env=gui_env)
         if not gui_dist_folder.is_dir():
             print(f"ERROR: Nuitka failed to create the GUI dist folder: {gui_dist_folder}")
             sys.exit(1)
@@ -529,7 +534,7 @@ def main() -> None:
     cli_dist_folder = cli_folder / "videocr_cli.dist"
     if cli_dist_folder.exists():
         shutil.rmtree(cli_dist_folder)
-    run_command([sys.executable, "-m", "nuitka", cli_script], cwd=str(cli_folder))
+    run_command([sys.executable, "-m", "nuitka", "--assume-yes-for-downloads", cli_script], cwd=str(cli_folder))
     if not cli_dist_folder.is_dir():
         print(f"ERROR: Nuitka failed to create the CLI dist folder: {cli_dist_folder}")
         sys.exit(1)

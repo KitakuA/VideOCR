@@ -131,6 +131,8 @@ jobs:
 
       - name: Build VideOCR Windows package
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $packageType = "${{ inputs.package_type }}"
           $wantInstaller = if ($packageType -eq "installer" -or $packageType -eq "both") { "true" } else { "false" }
@@ -155,6 +157,9 @@ jobs:
 
           Write-Host "Running: python $($buildArgs -join ' ')"
           python @buildArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
           Write-Host "=== Releases Directory Contents ==="
           Get-ChildItem -Path "Releases" | Format-Table Name, Length -AutoSize
