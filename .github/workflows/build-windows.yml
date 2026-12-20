@@ -129,6 +129,23 @@ jobs:
           Write-Host "App version: $appVersion"
           "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+      - name: Pre-build smoke test (CLI + GUI startup)
+        shell: pwsh
+        run: |
+          python CLI/videocr_cli.py --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $proc = Start-Process -FilePath "python" -ArgumentList "VideOCR.py" -PassThru -RedirectStandardError "prebuild_gui_stderr.log"
+          Start-Sleep -Seconds 5
+          if ($proc.HasExited) {
+            Write-Host "=== Pre-build VideOCR.py crashed on startup (exit $($proc.ExitCode)) ==="
+            if (Test-Path "prebuild_gui_stderr.log") { Get-Content "prebuild_gui_stderr.log" }
+            exit 1
+          }
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "prebuild_gui_stderr.log" -Force -ErrorAction SilentlyContinue
+          Write-Host "Pre-build GUI & CLI smoke test passed."
+
       - name: Build VideOCR Windows package
         shell: pwsh
         env:
@@ -166,6 +183,43 @@ jobs:
 
           Write-Host "=== Disk Space After Build ==="
           Get-PSDrive C | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,2)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
+
+      - name: Post-build smoke test (verify compiled VideOCR.exe & videocr-cli.exe)
+        shell: pwsh
+        run: |
+          $appDir = Get-ChildItem -Path "Releases" -Directory | Where-Object { $_.Name -like "VideOCR-*" } | Select-Object -First 1
+          if (-not $appDir) {
+            Write-Host "ERROR: Could not locate unpacked VideOCR-* directory in Releases/"
+            exit 1
+          }
+
+          $cliExe = Join-Path $appDir.FullName "videocr-cli.exe"
+          $guiExe = Join-Path $appDir.FullName "VideOCR.exe"
+
+          Write-Host "Testing CLI binary: $cliExe"
+          $cliHelp = & $cliExe --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $cliHelp -notmatch "--filter_mode") {
+            Write-Host "ERROR: videocr-cli.exe failed smoke test (exit $LASTEXITCODE)"
+            Write-Host $cliHelp
+            exit 1
+          }
+
+          Write-Host "Testing GUI binary: $guiExe"
+          $proc = Start-Process -FilePath $guiExe -WorkingDirectory $appDir.FullName -PassThru
+          Start-Sleep -Seconds 6
+          $errLog = Join-Path $appDir.FullName "error_log.txt"
+          if ($proc.HasExited) {
+            Write-Host "ERROR: VideOCR.exe exited prematurely with code $($proc.ExitCode)"
+            if (Test-Path $errLog) { Get-Content $errLog }
+            exit 1
+          }
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          if (Test-Path $errLog) {
+            Write-Host "ERROR: VideOCR.exe wrote error_log.txt during startup:"
+            Get-Content $errLog
+            exit 1
+          }
+          Write-Host "Post-build VideOCR.exe & videocr-cli.exe smoke test passed!"
 
       - name: Publish Draft GitHub Release
         uses: softprops/action-gh-release@v2

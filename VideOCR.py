@@ -38,9 +38,11 @@ import sys
 import threading
 import time
 import tkinter.font as tkFont
+import traceback
 import urllib.request
 import webbrowser
 from fractions import Fraction
+from types import TracebackType
 from typing import IO, Any, cast
 
 import av
@@ -228,6 +230,30 @@ def get_config_file_path() -> str:
 # --- Configuration ---
 PROGRAM_VERSION = __version__
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _handle_unhandled_exception(
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    exc_tb: TracebackType | None,
+) -> None:
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        return
+    tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    log_path = ""
+    with contextlib.suppress(Exception):
+        log_path = log_error(f"Unhandled exception:\n{tb_text}")
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+    if sys.platform == "win32" and os.environ.get("CI") != "true":
+        with contextlib.suppress(Exception):
+            msg = f"VideOCR encountered a fatal error:\n\n{exc_type.__name__}: {exc_value}"
+            if log_path:
+                msg += f"\n\nDetails saved to:\n{log_path}"
+            ctypes.windll.user32.MessageBoxW(0, msg, "VideOCR Error", 0x10)
+
+
+sys.excepthook = _handle_unhandled_exception
 LANGUAGES_DIR = os.path.join(APP_DIR, 'languages')
 VIDEOCR_PATH = find_videocr_program()
 DEFAULT_OUTPUT_SRT = ""
@@ -2824,7 +2850,7 @@ tab1_content = [
         [sg.Text("Mask Preview:", key='-LBL-PEAK_PREVIEW-'), sg.Push(), sg.Text("0 px", key='-PEAK_MASK_INFO-', size=(22, 1), justification='right')],
         [sg.Image(key='-PEAK_MASK_PREVIEW-', background_color='black')],
         [sg.Text("Text Brightness:", key='-LBL-PEAK_THRESH-'),
-         sg.Slider(range=(20, 250), default_value=DEFAULT_PEAK_THRESH, resolution=1, orientation='h', size=(30, 14), expand_x=True, enable_events=True, key='--peak_thresh', right_click_menu=make_reset_menu('--peak_thresh'))],
+         sg.Slider(range=(20, 250), default_value=DEFAULT_PEAK_THRESH, resolution=1, orientation='h', size=(30, 14), expand_x=True, enable_events=True, key='--peak_thresh')],
         [sg.Checkbox("Top-Hat (Anti-Glare)", default=False, key="--peak_tophat", enable_events=True, right_click_menu=make_reset_menu("--peak_tophat")),
          sg.Checkbox("Invert (Dark Text)", default=False, key="--peak_invert", enable_events=True, right_click_menu=make_reset_menu("--peak_invert")),
          sg.Checkbox("Skip B-Frames", default=True, key="--peak_skip_nonref", enable_events=True, right_click_menu=make_reset_menu("--peak_skip_nonref"))],
