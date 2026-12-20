@@ -187,9 +187,10 @@ jobs:
       - name: Post-build smoke test (verify compiled VideOCR.exe & videocr-cli.exe)
         shell: pwsh
         run: |
-          $appDir = Get-ChildItem -Path "Releases" -Directory | Where-Object { $_.Name -like "VideOCR-*" } | Select-Object -First 1
+          $appDir = Get-ChildItem -Path "Releases" -Directory | Where-Object { Test-Path (Join-Path $_.FullName "VideOCR.exe") } | Select-Object -First 1
           if (-not $appDir) {
-            Write-Host "ERROR: Could not locate unpacked VideOCR-* directory in Releases/"
+            Write-Host "ERROR: Could not locate unpacked GUI directory containing VideOCR.exe in Releases/"
+            Get-ChildItem -Path "Releases" -Directory | Format-Table Name -AutoSize
             exit 1
           }
 
