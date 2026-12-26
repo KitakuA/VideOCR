@@ -9,6 +9,7 @@ import queue
 import re
 import shutil
 import threading
+import time
 from typing import Any, cast
 
 import av
@@ -70,7 +71,8 @@ class Video:
                 crop_zones: list[dict[str, int]], ocr_image_max_width: int, disable_stitching: bool, normalize_to_simplified_chinese: bool,
                 save_ocr_images: bool, ocr_images_output_dir: str,
                 filter_mode: str = "ssim", peak_thresh: int = 195, peak_invert: bool = False, peak_tophat: bool = False,
-                peak_min_ms: int = 150, peak_workers: int | None = None, peak_skip_nonref: bool = True) -> None:
+                peak_min_ms: int = 150, peak_workers: int | None = None, peak_skip_nonref: bool = True,
+                peak_sample_fps: float = 15.0, peak_gpu_decode: bool = False) -> None:
         conf_threshold_ratio = conf_threshold / 100
         ssim_threshold_ratio = ssim_threshold / 100
         self.lang = lang
@@ -428,6 +430,8 @@ class Video:
             peak_event_times: dict[tuple[int, int], tuple[float, float]] = {}
             num_workers = num_writers = (os.cpu_count() or 1) // 4 + 1
             ocr_end = 0
+            t_pipeline_start = time.perf_counter()
+            t_step1_start = t_pipeline_start
 
             if filter_mode == "typewriter":
                 zones_coded = [cast(tuple[int, int, int, int], z['crop_box_coded']) for z in self.validated_zones]
@@ -437,6 +441,7 @@ class Video:
                     curr_str = utils.get_srt_timestamp_from_ms(curr_rel_ms).split(',')[0]
                     print(f"\rStep 1/3: Processing video... Current: {curr_str} / {target_end_str}, Frame: {frames_seen}", end="", flush=True)
 
+                peak_stats = peak_filter.PeakFilterStats()
                 peak_events, total_peak_frames = peak_filter.extract_peak_events(
                     video_path=self.path,
                     zones_coded=zones_coded,
@@ -451,8 +456,11 @@ class Video:
                     min_dur_ms=float(peak_min_ms),
                     workers=peak_workers,
                     skip_nonref=peak_skip_nonref,
+                    sample_fps=peak_sample_fps,
+                    use_gpu_decode=peak_gpu_decode,
                     progress_callback=_peak_progress,
                     cancel_event=stop_event,
+                    stats_out=peak_stats,
                 )
 
                 if total_peak_frames > 0:
@@ -523,6 +531,27 @@ class Video:
 
                     if error_list:
                         raise error_list[0]
+
+                step1_elapsed = time.perf_counter() - t_step1_start
+                span_sec = ((target_end_ms - target_start_ms) / 1000.0) if target_end_ms is not None else (self.duration_ms / 1000.0)
+                rt_speed = (span_sec / step1_elapsed) if (span_sec > 0 and step1_elapsed > 0) else 0.0
+                eval_pct = 100.0 * peak_stats.frames_evaluated / max(1, peak_stats.frames_decoded)
+                print(
+                    f"[Profile] Video: {peak_stats.codec_name or 'unknown'} ({peak_stats.pix_fmt or '?'}), "
+                    f"{self.width}x{self.height} @ {peak_stats.fps:.2f}fps, has_b_frames={peak_stats.has_b_frames}, "
+                    f"workers={peak_stats.workers_used}, chunks={peak_stats.chunks_total}",
+                    flush=True,
+                )
+                gpu_tag = f" {peak_stats.gpu_decoder}" if peak_stats.gpu_decoder else ""
+                print(
+                    f"[Profile] Step 1 (Peak Filter): {step1_elapsed:.2f}s ({rt_speed:.2f}x RT) | "
+                    f"sample_fps={peak_stats.sample_fps:g}, "
+                    f"chunks={peak_stats.chunks_total} (gpu={peak_stats.gpu_chunks}{gpu_tag}, cpu={peak_stats.cpu_chunks}), "
+                    f"decoded={peak_stats.frames_decoded}, evaluated={peak_stats.frames_evaluated} ({eval_pct:.1f}%), "
+                    f"y_gate_skipped={peak_stats.y_gate_skipped}, events={peak_stats.events_emitted}, "
+                    f"retries=({peak_stats.retry_stage1_count} seek / {peak_stats.retry_stage2_count} full)",
+                    flush=True,
+                )
             else:
                 # Start Threads (Standard SSIM mode)
                 producer = threading.Thread(target=producer_thread)
@@ -670,12 +699,15 @@ class Video:
                         total_duration = self.frame_timestamps[max_idx] - self.frame_timestamps[min_idx]
                         self.avg_frame_duration_ms = total_duration / (max_idx - min_idx)
 
+                print(f"[Profile] Step 1 (SSIM): {time.perf_counter() - t_step1_start:.2f}s | frames={ocr_end}", flush=True)
+
             if det_counter == 0:
                 return
 
             # --------------------------------------------------------
             # Detection pass and SSIM filtering on detected text boxes
             # --------------------------------------------------------
+            t_step2_start = time.perf_counter()
             TIGHT_BOX_SSIM_THRESHOLD = 0.85
             total_stitched_frames = sum(len(mappings) for mappings in det_stitch_map.values())
             print(f"Running Text-Detection-Only pass on {total_stitched_frames} filtered frame(s) stitched into {det_counter} image grid(s)...", flush=True)
@@ -684,6 +716,7 @@ class Video:
                 self.paddleocr_path,
                 "text_detection",
                 "--input", det_stitched_dir,
+                "--device", "gpu" if use_gpu else "cpu",
                 "--model_dir", self.det_model_dir,
                 "--model_name", os.path.basename(self.det_model_dir)
             ]
@@ -967,6 +1000,7 @@ class Video:
                     raise error_list[0]
 
             print(f"\nFiltered out {frames_deleted_count} redundant frame(s) via Text-Detection and tight-box SSIM analysis.", flush=True)
+            print(f"[Profile] Step 2 (Detection): {time.perf_counter() - t_step2_start:.2f}s | kept={rec_counter}/{total_stitched_frames}", flush=True)
 
             if rec_counter == 0:
                 return
@@ -974,6 +1008,7 @@ class Video:
             # --------------------------------------------------------
             # Recognition Pass
             # --------------------------------------------------------
+            t_step3_start = time.perf_counter()
             rec_ocr_outputs: dict[str, list[Any]] = {}
             ocr_image_index = 0
 
@@ -1080,6 +1115,12 @@ class Video:
                         except Exception as e:
                             print(f"Error parsing OCR for {current_image}: {e}", flush=True)
                 print()
+
+            print(
+                f"[Profile] Step 3 (OCR): {time.perf_counter() - t_step3_start:.2f}s | "
+                f"images={len(rec_image_map)} | total={time.perf_counter() - t_pipeline_start:.2f}s",
+                flush=True,
+            )
 
             # Map 2D coordinates
             ocr_outputs: dict[tuple[int, int], list[Any]] = {}

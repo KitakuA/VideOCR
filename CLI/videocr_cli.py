@@ -132,6 +132,8 @@ def main() -> None:
     parser.add_argument('--peak_min_ms', type=restricted_int(min_val=1), default=150, help='Minimum subtitle duration in milliseconds for typewriter mode (default: 150)')
     parser.add_argument('--peak_workers', type=restricted_int(min_val=0), default=0, help='Number of parallel worker processes for typewriter mode (0 = auto, default: 0)')
     parser.add_argument('--peak_skip_nonref', type=lambda x: x.lower() == 'true', default=True, help='Skip non-reference (B) frames during decode in typewriter mode for faster processing (default: true)')
+    parser.add_argument('--peak_sample_fps', type=restricted_float(0.0, 60.0), default=15.0, help='Sampling rate (fps) in typewriter mode: 0 = exact frame backtracking, 1..60 = fixed sampling cadence (default: 15)')
+    parser.add_argument('--peak_gpu_decode', type=lambda x: x.lower() == 'true', default=False, help='Enable hybrid NVIDIA CUVID hardware decode worker alongside CPU workers in typewriter mode (default: false)')
     parser.add_argument('--subtitle_position', type=str, choices=['center', 'left', 'right', 'any'], default='center', help='Subtitle position alignment (default: center)')
     parser.add_argument('--frames_to_skip', type=restricted_int(min_val=0), default=1, help='Frames to skip (default: 1)')
     parser.add_argument('--normalize_to_simplified_chinese', type=lambda x: x.lower() == 'true', default=True, help='Normalize Traditional Chinese characters to Simplified Chinese (default: true)')
@@ -235,6 +237,8 @@ def main() -> None:
                 peak_min_ms=args.peak_min_ms,
                 peak_workers=args.peak_workers if args.peak_workers > 0 else None,
                 peak_skip_nonref=args.peak_skip_nonref,
+                peak_sample_fps=args.peak_sample_fps,
+                peak_gpu_decode=args.peak_gpu_decode,
             )
     except ValueError as e:
         print(f"Error: {e}")

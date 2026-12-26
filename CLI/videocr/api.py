@@ -15,7 +15,8 @@ def save_subtitles_to_file(
         min_subtitle_duration_sec: float = 0.2, normalize_to_simplified_chinese: bool = True, subtitle_alignments: list[str | None] | None = None,
         save_ocr_images: bool = False, ocr_images_output_dir: str = 'ocr_images',
         filter_mode: str = 'ssim', peak_thresh: int = 195, peak_invert: bool = False, peak_tophat: bool = False,
-        peak_min_ms: int = 150, peak_workers: int | None = None, peak_skip_nonref: bool = True) -> None:
+        peak_min_ms: int = 150, peak_workers: int | None = None, peak_skip_nonref: bool = True,
+        peak_sample_fps: float = 15.0, peak_gpu_decode: bool = False) -> None:
 
     if crop_zones is None:
         crop_zones = []
@@ -49,7 +50,8 @@ def save_subtitles_to_file(
             normalize_to_simplified_chinese, save_ocr_images, ocr_images_output_dir,
             filter_mode=filter_mode, peak_thresh=peak_thresh, peak_invert=peak_invert,
             peak_tophat=peak_tophat, peak_min_ms=peak_min_ms, peak_workers=peak_workers,
-            peak_skip_nonref=peak_skip_nonref,
+            peak_skip_nonref=peak_skip_nonref, peak_sample_fps=peak_sample_fps,
+            peak_gpu_decode=peak_gpu_decode,
         )
     except Exception as e:
         print(f"\nError: {e}", flush=True)

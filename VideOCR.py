@@ -47,9 +47,11 @@ from typing import IO, Any, cast
 
 import av
 import cv2
+import numpy as np
 import psgdnd as dnd  # type: ignore
 import psutil  # type: ignore
 import PySimpleGUI as sg  # type: ignore
+from numpy.typing import NDArray
 from wakepy import keep
 
 if sys.platform == "win32":
@@ -273,7 +275,10 @@ DEFAULT_TIME_START = "0:00"
 DEFAULT_FILTER_MODE = "ssim"
 DEFAULT_PEAK_THRESH = 195
 DEFAULT_PEAK_MIN_MS = 150
-DEFAULT_PEAK_WORKERS = max(1, min(4, os.cpu_count() or 1))
+_CPU_COUNT = os.cpu_count() or 1
+DEFAULT_PEAK_WORKERS = max(1, min(8, _CPU_COUNT // 2 if _CPU_COUNT >= 8 else _CPU_COUNT))
+DEFAULT_PEAK_SAMPLE_FPS = 15
+DEFAULT_PEAK_GPU_DECODE = False
 FILTER_MODES_LIST = [
     ('filter_mode_ssim', 'ssim'),
     ('filter_mode_typewriter', 'typewriter'),
@@ -281,6 +286,17 @@ FILTER_MODES_LIST = [
 FILTER_MODE_FALLBACKS = {
     'filter_mode_ssim': 'Standard (SSIM)',
     'filter_mode_typewriter': 'Typewriter & Fade (Peak-State)',
+}
+DEFAULT_PEAK_OVERLAY_MODE = "overlay"
+PEAK_OVERLAY_MODES_LIST = [
+    ("peak_overlay_highlight", "overlay"),
+    ("peak_overlay_mask", "mask"),
+    ("peak_overlay_off", "original"),
+]
+PEAK_OVERLAY_MODE_FALLBACKS = {
+    "peak_overlay_highlight": "Green Overlay",
+    "peak_overlay_mask": "B&W Mask",
+    "peak_overlay_off": "Original Video",
 }
 KEY_SEEK_STEP = 1
 CONFIG_FILE = get_config_file_path()
@@ -603,13 +619,17 @@ def update_gui_text(window: sg.Window, is_paused: bool = False) -> None:
         '-LBL-FILTER_MODE-': {'text': 'lbl_filter_mode', 'tooltip': 'tip_filter_mode'},
         '--filter_mode': {'tooltip': 'tip_filter_mode'},
         '-LBL-PEAK_PREVIEW-': {'text': 'lbl_peak_preview'},
+        '-PEAK_OVERLAY_MODE-': {'tooltip': 'tip_peak_overlay'},
         '-LBL-PEAK_THRESH-': {'text': 'lbl_peak_thresh', 'tooltip': 'tip_peak_thresh'},
         '--peak_thresh': {'tooltip': 'tip_peak_thresh'},
         '--peak_tophat': {'text': 'chk_peak_tophat', 'tooltip': 'tip_peak_tophat'},
         '--peak_invert': {'text': 'chk_peak_invert', 'tooltip': 'tip_peak_invert'},
         '--peak_skip_nonref': {'text': 'chk_peak_skip_nonref', 'tooltip': 'tip_peak_skip_nonref'},
+        '--peak_gpu_decode': {'text': 'chk_peak_gpu_decode', 'tooltip': 'tip_peak_gpu_decode'},
         '-LBL-PEAK_MIN_MS-': {'text': 'lbl_peak_min_ms', 'tooltip': 'tip_peak_min_ms'},
         '--peak_min_ms': {'tooltip': 'tip_peak_min_ms'},
+        '-LBL-PEAK_SAMPLE_FPS-': {'text': 'lbl_peak_sample_fps', 'tooltip': 'tip_peak_sample_fps'},
+        '--peak_sample_fps': {'tooltip': 'tip_peak_sample_fps'},
         '-LBL-PEAK_WORKERS-': {'text': 'lbl_peak_workers', 'tooltip': 'tip_peak_workers'},
         '--peak_workers': {'tooltip': 'tip_peak_workers'},
         '-BTN-HELP-': {'text': 'btn_how_to_use'},
@@ -1097,18 +1117,84 @@ def update_peak_controls_visibility(window: sg.Window, values: dict[str, Any]) -
             window['-TAB1_COL-'].contents_changed()
 
 
+def get_internal_peak_overlay_mode(display_val: str | None) -> str:
+    """Maps a localized peak overlay mode combo label back to its internal value."""
+    if display_val in ('overlay', 'mask', 'original'):
+        return display_val
+    display_to_internal = {
+        LANG.get(lang_key, PEAK_OVERLAY_MODE_FALLBACKS[lang_key]): internal_val
+        for lang_key, internal_val in PEAK_OVERLAY_MODES_LIST
+    }
+    return display_to_internal.get(display_val or '', DEFAULT_PEAK_OVERLAY_MODE)
+
+
+def update_peak_overlay_combo(window: sg.Window, selected_internal_mode: str | None = None) -> None:
+    """Updates the peak canvas overlay mode combo box with translated labels."""
+    mode_to_select = selected_internal_mode if selected_internal_mode in ('overlay', 'mask', 'original') else DEFAULT_PEAK_OVERLAY_MODE
+    internal_to_display = {
+        internal_val: LANG.get(lang_key, PEAK_OVERLAY_MODE_FALLBACKS[lang_key])
+        for lang_key, internal_val in PEAK_OVERLAY_MODES_LIST
+    }
+    display_mode = internal_to_display.get(mode_to_select, internal_to_display[DEFAULT_PEAK_OVERLAY_MODE])
+    translated_modes = [internal_to_display[internal_val] for _, internal_val in PEAK_OVERLAY_MODES_LIST]
+    if '-PEAK_OVERLAY_MODE-' in window.AllKeysDict:
+        window['-PEAK_OVERLAY_MODE-'].update(value=display_mode, values=translated_modes, size=(18, 3))
+
+
 _peak_roi_cache: dict[str, Any] = {'key': None, 'roi': None}
+_canvas_rgb_cache: dict[str, Any] = {'id': None, 'rgb': None}
+
+
+def _get_canvas_base_rgb(ppm_bytes: bytes | None, expected_w: int, expected_h: int) -> NDArray[np.uint8] | None:
+    """Safely decodes and caches the current canvas binary P6 PPM image as an RGB ndarray."""
+    if not ppm_bytes or expected_w <= 0 or expected_h <= 0:
+        return None
+    if _canvas_rgb_cache['id'] == id(ppm_bytes) and _canvas_rgb_cache['rgb'] is not None:
+        cached: NDArray[np.uint8] = _canvas_rgb_cache['rgb']
+        if cached.shape == (expected_h, expected_w, 3):
+            return cached
+    try:
+        parts = ppm_bytes.split(b'\n', 3)
+        if len(parts) < 4 or parts[0].strip() != b'P6':
+            return None
+        dims = parts[1].strip().split()
+        if len(dims) != 2:
+            return None
+        w, h = int(dims[0]), int(dims[1])
+        if w != expected_w or h != expected_h:
+            return None
+        needed = w * h * 3
+        payload = parts[3]
+        if len(payload) < needed:
+            return None
+        rgb = np.frombuffer(payload, dtype=np.uint8, count=needed).reshape((h, w, 3))
+        _canvas_rgb_cache['id'] = id(ppm_bytes)
+        _canvas_rgb_cache['rgb'] = rgb
+        return rgb
+    except Exception:
+        return None
+
+
+def clear_peak_canvas_overlay(window: sg.Window) -> None:
+    """Deletes the active peak mask overlay image from the main preview canvas."""
+    fig_id = getattr(window, 'peak_overlay_fig_id', None)
+    if fig_id is not None and '-GRAPH-' in window.AllKeysDict:
+        with contextlib.suppress(Exception):
+            window['-GRAPH-'].delete_figure(fig_id)
+    window.peak_overlay_fig_id = None
 
 
 def update_peak_mask_preview(window: sg.Window, values: dict[str, Any]) -> None:
-    """Renders the live B&W text mask preview bar and pixel count using cached frame ROI."""
+    """Renders the DPI-aware stroke-preserving mask preview bar, health status, and main-canvas overlay."""
     if '-PEAK_MASK_PREVIEW-' not in window.AllKeysDict:
         return
     if get_internal_filter_mode(values.get('--filter_mode')) != 'typewriter':
+        clear_peak_canvas_overlay(window)
         return
 
     frame = video_manager.last_frame
     if frame is None or original_frame_width <= 0 or original_frame_height <= 0:
+        clear_peak_canvas_overlay(window)
         if '-PEAK_MASK_INFO-' in window.AllKeysDict:
             window['-PEAK_MASK_INFO-'].update("0 px")
         return
@@ -1163,6 +1249,7 @@ def update_peak_mask_preview(window: sg.Window, values: dict[str, Any]) -> None:
     y2 = max(y1, min(fh, y2))
 
     if x2 - x1 < 2 or y2 - y1 < 2:
+        clear_peak_canvas_overlay(window)
         if '-PEAK_MASK_INFO-' in window.AllKeysDict:
             window['-PEAK_MASK_INFO-'].update(f"{zone_prefix}0 px")
         return
@@ -1178,7 +1265,7 @@ def update_peak_mask_preview(window: sg.Window, values: dict[str, Any]) -> None:
     if _peak_roi_cache['key'] == cache_key and _peak_roi_cache['roi'] is not None:
         roi = _peak_roi_cache['roi']
     else:
-        roi = extract_bgr_roi(frame, x1, y1, x2, y2) if peak_tophat else extract_luma_roi(frame, x1, y1, x2, y2)
+        roi = extract_bgr_roi(frame, x1, y1, x2, y2, exact_color=False) if peak_tophat else extract_luma_roi(frame, x1, y1, x2, y2)
         _peak_roi_cache['key'] = cache_key
         _peak_roi_cache['roi'] = roi
 
@@ -1190,21 +1277,70 @@ def update_peak_mask_preview(window: sg.Window, values: dict[str, Any]) -> None:
         vid_w=original_frame_width,
     )
 
-    eff_scale = gui_scale_multiplier if gui_scale_multiplier is not None else 1.0
-    max_w = max(120, graph_size[0])
-    max_h = max(48, int(68 * eff_scale))
+    eff_scale = gui_scale_multiplier if gui_scale_multiplier is not None else get_dpi_scaling()
+    max_w = max(240, graph_size[0])
+    max_h = max(96, int(130 * eff_scale))
     mh, mw = mask.shape[:2]
     scale = min(max_w / float(mw), max_h / float(mh))
     disp_w = max(2, int(round(mw * scale)))
     disp_h = max(2, int(round(mh * scale)))
 
-    resized_mask = cv2.resize(mask, (disp_w, disp_h), interpolation=cv2.INTER_NEAREST)
-    rgb_mask = cv2.cvtColor(resized_mask, cv2.COLOR_GRAY2RGB)
+    down_bar = cv2.resize(mask, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
+    boosted_bar = np.clip(down_bar.astype(np.uint16) * 3, 0, 255).astype(np.uint8)
+    rgb_mask = cv2.cvtColor(boosted_bar, cv2.COLOR_GRAY2RGB)
     ppm_bytes = f"P6\n{disp_w} {disp_h}\n255\n".encode('ascii') + rgb_mask.tobytes()
 
     window['-PEAK_MASK_PREVIEW-'].update(data=ppm_bytes)
+
+    roi_area = max(1, (x2 - x1) * (y2 - y1))
+    pct = (px / float(roi_area)) * 100.0
+    if px < 35:
+        status_txt = LANG.get('peak_status_empty', 'No Text')
+    elif pct > 25.0:
+        status_txt = f"⚠ {LANG.get('peak_status_noisy', 'High Noise')}"
+    else:
+        status_txt = LANG.get('peak_status_ok', 'OK')
     if '-PEAK_MASK_INFO-' in window.AllKeysDict:
-        window['-PEAK_MASK_INFO-'].update(f"{zone_prefix}{px} px")
+        window['-PEAK_MASK_INFO-'].update(f"{zone_prefix}{px:,} px ({pct:.2f}%) · {status_txt}")
+
+    clear_peak_canvas_overlay(window)
+    overlay_mode = get_internal_peak_overlay_mode(values.get('-PEAK_OVERLAY_MODE-'))
+    if (
+        overlay_mode in ('overlay', 'mask')
+        and '-GRAPH-' in window.AllKeysDict
+        and current_image_bytes
+        and resized_frame_width > 0
+        and resized_frame_height > 0
+    ):
+        disp_x1 = max(0, min(resized_frame_width - 1, int(round(x1 * resized_frame_width / float(fw)))))
+        disp_y1 = max(0, min(resized_frame_height - 1, int(round(y1 * resized_frame_height / float(fh)))))
+        disp_x2 = max(disp_x1 + 1, min(resized_frame_width, int(round(x2 * resized_frame_width / float(fw)))))
+        disp_y2 = max(disp_y1 + 1, min(resized_frame_height, int(round(y2 * resized_frame_height / float(fh)))))
+        patch_w = disp_x2 - disp_x1
+        patch_h = disp_y2 - disp_y1
+        if patch_w >= 2 and patch_h >= 2:
+            down_canvas = cv2.resize(mask, (patch_w, patch_h), interpolation=cv2.INTER_AREA)
+            if overlay_mode == 'overlay':
+                base_rgb = _get_canvas_base_rgb(current_image_bytes, resized_frame_width, resized_frame_height)
+                if base_rgb is not None:
+                    base_patch = base_rgb[disp_y1:disp_y2, disp_x1:disp_x2]
+                    patch: NDArray[np.uint8] = (base_patch.astype(np.uint16) * 35 // 100).astype(np.uint8)
+                    patch[down_canvas >= 25] = (0, 255, 110)
+                else:
+                    boosted_canvas = np.clip(down_canvas.astype(np.uint16) * 3, 0, 255).astype(np.uint8)
+                    patch = np.asarray(cv2.cvtColor(boosted_canvas, cv2.COLOR_GRAY2RGB), dtype=np.uint8)
+            else:
+                boosted_canvas = np.clip(down_canvas.astype(np.uint16) * 3, 0, 255).astype(np.uint8)
+                patch = np.asarray(cv2.cvtColor(boosted_canvas, cv2.COLOR_GRAY2RGB), dtype=np.uint8)
+
+            patch_ppm = f"P6\n{patch_w} {patch_h}\n255\n".encode('ascii') + patch.tobytes()
+            window.peak_overlay_fig_id = window['-GRAPH-'].draw_image(
+                data=patch_ppm,
+                location=(disp_x1 + image_offset_x, disp_y1 + image_offset_y),
+            )
+            for rect_id in getattr(window, 'drawn_rect_ids', []):
+                with contextlib.suppress(Exception):
+                    window['-GRAPH-'].Widget.tag_raise(rect_id)
 
 
 def get_alignment_index(key: str) -> int:
@@ -1297,8 +1433,10 @@ def get_default_settings() -> dict[str, Any]:
     '--peak_invert': False,
     '--peak_tophat': False,
     '--peak_min_ms': str(DEFAULT_PEAK_MIN_MS),
+    '--peak_sample_fps': str(DEFAULT_PEAK_SAMPLE_FPS),
     '--peak_workers': str(DEFAULT_PEAK_WORKERS),
     '--peak_skip_nonref': True,
+    '--peak_gpu_decode': DEFAULT_PEAK_GPU_DECODE,
     '--ocr_image_max_width': str(DEFAULT_OCR_IMAGE_MAX_WIDTH),
     '--disable_stitching': False,
     '--frames_to_skip': str(DEFAULT_FRAMES_TO_SKIP),
@@ -1331,7 +1469,8 @@ def get_default_settings() -> dict[str, Any]:
 OCR_SETTINGS_RESET_KEYS = [
     '--time_start', '--time_end', '--conf_threshold', '--sim_threshold', '--max_merge_gap',
     '--brightness_threshold', '--ssim_threshold', '--filter_mode', '--peak_thresh',
-    '--peak_invert', '--peak_tophat', '--peak_min_ms', '--peak_workers', '--peak_skip_nonref',
+    '--peak_invert', '--peak_tophat', '--peak_min_ms', '--peak_sample_fps',
+    '--peak_workers', '--peak_skip_nonref', '--peak_gpu_decode',
     '--ocr_image_max_width', '--disable_stitching',
     '--frames_to_skip', '--min_subtitle_duration', '--use_gpu', '--use_fullframe', '--use_dual_zone',
     'enable_subtitle_alignment', '--subtitle_alignment', '--subtitle_alignment2', '--use_angle_cls',
@@ -1370,12 +1509,14 @@ def apply_ui_language_change(window: sg.Window, selected_native_name: str) -> No
     saved_internal_pos = pos_display_to_internal_map.get(selected_pos_display_name, DEFAULT_INTERNAL_SUBTITLE_POSITION)
 
     saved_internal_filter_mode = get_internal_filter_mode(window['--filter_mode'].Widget.get()) if '--filter_mode' in window.AllKeysDict else DEFAULT_FILTER_MODE
+    saved_internal_overlay_mode = get_internal_peak_overlay_mode(window['-PEAK_OVERLAY_MODE-'].Widget.get()) if '-PEAK_OVERLAY_MODE-' in window.AllKeysDict else DEFAULT_PEAK_OVERLAY_MODE
 
     load_language(lang_code)
     update_gui_text(window, is_paused=was_paused)
 
     update_subtitle_pos_combo(window, saved_internal_pos)
     update_filter_mode_combo(window, saved_internal_filter_mode)
+    update_peak_overlay_combo(window, saved_internal_overlay_mode)
 
     if video_path:
         update_time_display(window, current_time_ms, video_duration_ms)
@@ -1565,6 +1706,7 @@ def load_settings(window: sg.Window) -> None:
 
                 saved_filter_mode = config.get(CONFIG_SECTION, '--filter_mode', fallback=DEFAULT_FILTER_MODE)
                 update_filter_mode_combo(window, saved_filter_mode)
+                update_peak_overlay_combo(window)
 
                 saved_idx = config.getint(CONFIG_SECTION, '-POST_ACTION-', fallback=0)
                 update_post_action_combo(window, saved_idx)
@@ -1599,8 +1741,10 @@ def load_settings(window: sg.Window) -> None:
                     ('--peak_invert', 'checkbox'),
                     ('--peak_tophat', 'checkbox'),
                     ('--peak_min_ms', 'input'),
+                    ('--peak_sample_fps', 'input'),
                     ('--peak_workers', 'input'),
                     ('--peak_skip_nonref', 'checkbox'),
+                    ('--peak_gpu_decode', 'checkbox'),
                     ('--ocr_image_max_width', 'input'),
                     ('--disable_stitching', 'checkbox'),
                     ('--frames_to_skip', 'input'),
@@ -1672,6 +1816,7 @@ def load_settings(window: sg.Window) -> None:
 
         update_subtitle_pos_combo(window)
         update_filter_mode_combo(window)
+        update_peak_overlay_combo(window)
         update_post_action_combo(window)
         update_alignment_combos(window)
         update_gui_scaling_combo(window)
@@ -2134,6 +2279,7 @@ def get_processing_args(values: dict[str, Any], window: sg.Window) -> tuple[dict
     }
     if filter_mode == 'typewriter':
         numeric_params['--peak_min_ms'] = (int, 1, None, "Min Duration (ms)")
+        numeric_params['--peak_sample_fps'] = (float, 0.0, 60.0, "Sample FPS")
         numeric_params['--peak_workers'] = (int, 0, None, "Workers")
 
     for key, (cast_type, min_val, max_val, name) in numeric_params.items():
@@ -2189,7 +2335,7 @@ def get_processing_args(values: dict[str, Any], window: sg.Window) -> tuple[dict
         '--save_crop_box', '--check_for_updates', '--language', '--use_dual_zone',
         '--subtitle_alignment', '--subtitle_alignment2', '--filter_mode',
         '--peak_thresh', '--peak_invert', '--peak_tophat', '--peak_min_ms',
-        '--peak_workers', '--peak_skip_nonref',
+        '--peak_sample_fps', '--peak_workers', '--peak_skip_nonref', '--peak_gpu_decode',
     }
     for key in values:
         if key.startswith('--') and key not in ignored_gui_keys:
@@ -2212,10 +2358,14 @@ def get_processing_args(values: dict[str, Any], window: sg.Window) -> tuple[dict
         peak_min_ms_str = str(values.get('--peak_min_ms', DEFAULT_PEAK_MIN_MS)).strip()
         if peak_min_ms_str:
             args['peak_min_ms'] = peak_min_ms_str
+        peak_sample_fps_str = str(values.get('--peak_sample_fps', DEFAULT_PEAK_SAMPLE_FPS)).strip()
+        if peak_sample_fps_str:
+            args['peak_sample_fps'] = peak_sample_fps_str
         peak_workers_str = str(values.get('--peak_workers', DEFAULT_PEAK_WORKERS)).strip()
         if peak_workers_str:
             args['peak_workers'] = peak_workers_str
         args['peak_skip_nonref'] = bool(values.get('--peak_skip_nonref', True))
+        args['peak_gpu_decode'] = bool(values.get('--peak_gpu_decode', DEFAULT_PEAK_GPU_DECODE))
 
     # Conditionally add subtitle alignment args if the feature is enabled
     if values.get('enable_subtitle_alignment'):
@@ -2847,17 +2997,23 @@ tab1_content = [
     ],
     [sg.Text("Crop Box (X, Y, W, H):", key='-LBL-CROP_BOX-'), sg.Text("Not Set", key="-CROP_COORDS-", size=(45, 1), expand_x=True)],
     [sg.pin(sg.Column([
-        [sg.Text("Mask Preview:", key='-LBL-PEAK_PREVIEW-'), sg.Push(), sg.Text("0 px", key='-PEAK_MASK_INFO-', size=(22, 1), justification='right')],
+        [sg.Text("Mask Preview:", key='-LBL-PEAK_PREVIEW-'),
+         sg.Combo([], key='-PEAK_OVERLAY_MODE-', size=(18, 3), readonly=True, enable_events=True),
+         sg.Push(),
+         sg.Text("0 px", key='-PEAK_MASK_INFO-', size=(34, 1), justification='right')],
         [sg.Image(key='-PEAK_MASK_PREVIEW-', background_color='black')],
         [sg.Text("Text Brightness:", key='-LBL-PEAK_THRESH-'),
          sg.Slider(range=(20, 250), default_value=DEFAULT_PEAK_THRESH, resolution=1, orientation='h', size=(30, 14), expand_x=True, enable_events=True, key='--peak_thresh')],
         [sg.Checkbox("Top-Hat (Anti-Glare)", default=False, key="--peak_tophat", enable_events=True, right_click_menu=make_reset_menu("--peak_tophat")),
-         sg.Checkbox("Invert (Dark Text)", default=False, key="--peak_invert", enable_events=True, right_click_menu=make_reset_menu("--peak_invert")),
-         sg.Checkbox("Skip B-Frames", default=True, key="--peak_skip_nonref", enable_events=True, right_click_menu=make_reset_menu("--peak_skip_nonref"))],
+         sg.Checkbox("Invert (Dark Text)", default=False, key="--peak_invert", enable_events=True, right_click_menu=make_reset_menu("--peak_invert"))],
+        [sg.Checkbox("Skip B-Frames", default=True, key="--peak_skip_nonref", enable_events=True, right_click_menu=make_reset_menu("--peak_skip_nonref")),
+         sg.Checkbox("GPU Hybrid Decode (CUVID)", default=DEFAULT_PEAK_GPU_DECODE, key="--peak_gpu_decode", enable_events=True, right_click_menu=make_reset_menu("--peak_gpu_decode"))],
         [sg.Text("Min Duration (ms):", key='-LBL-PEAK_MIN_MS-'),
-         sg.Input(str(DEFAULT_PEAK_MIN_MS), key="--peak_min_ms", size=(8, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_min_ms")),
-         sg.Text("Workers:", key='-LBL-PEAK_WORKERS-', pad=((14, 4), 0)),
-         sg.Input(str(DEFAULT_PEAK_WORKERS), key="--peak_workers", size=(6, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_workers"))],
+         sg.Input(str(DEFAULT_PEAK_MIN_MS), key="--peak_min_ms", size=(7, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_min_ms")),
+         sg.Text("Sample FPS (0-60):", key='-LBL-PEAK_SAMPLE_FPS-', pad=((12, 4), 0)),
+         sg.Input(str(DEFAULT_PEAK_SAMPLE_FPS), key="--peak_sample_fps", size=(5, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_sample_fps")),
+         sg.Text("Workers:", key='-LBL-PEAK_WORKERS-', pad=((12, 4), 0)),
+         sg.Input(str(DEFAULT_PEAK_WORKERS), key="--peak_workers", size=(5, 1), enable_events=True, right_click_menu=make_reset_menu("--peak_workers"))],
     ], key='-PEAK_PANEL-', visible=False, expand_x=True, pad=(0, (4, 6))))],
     [sg.Button("Run", key="-BTN-RUN-", right_click_menu=make_copy_command_menu()),
      sg.Button("Pause", key="-BTN-PAUSE-", disabled=True),
@@ -3166,6 +3322,7 @@ graph = window["-GRAPH-"]
 def reset_crop_state() -> None:
     """Resets all variables related to crop boxes."""
     global graph
+    clear_peak_canvas_overlay(window)
     for fig_id in getattr(window, 'drawn_rect_ids', []):
         graph.delete_figure(fig_id)
     window.drawn_rect_ids = []
@@ -3188,6 +3345,7 @@ def redraw_canvas_and_boxes() -> None:
     global graph, current_image_bytes, image_offset_x, image_offset_y, resized_frame_width, resized_frame_height
 
     graph.erase()
+    window.peak_overlay_fig_id = None
     if current_image_bytes:
         graph.draw_image(data=current_image_bytes, location=(image_offset_x, image_offset_y))
 
@@ -3372,8 +3530,10 @@ KEYS_TO_AUTOSAVE = [
     '--peak_invert',
     '--peak_tophat',
     '--peak_min_ms',
+    '--peak_sample_fps',
     '--peak_workers',
     '--peak_skip_nonref',
+    '--peak_gpu_decode',
     '--ocr_image_max_width',
     '--disable_stitching',
     '--frames_to_skip',
@@ -3500,6 +3660,7 @@ while True:
                 resized_frame_width, resized_frame_height = res_w, res_h
                 image_offset_x, image_offset_y = off_x, off_y
                 redraw_canvas_and_boxes()
+                update_peak_mask_preview(window, values)
 
     if pending_peak_thresh_save and (time.time() - peak_thresh_last_event_time > 0.35):
         pending_peak_thresh_save = False
@@ -3511,6 +3672,9 @@ while True:
         update_peak_mask_preview(window, values)
         peak_thresh_last_event_time = time.time()
         pending_peak_thresh_save = True
+
+    if event == '-PEAK_OVERLAY_MODE-' and values is not None:
+        update_peak_mask_preview(window, values)
 
     # --- Save settings ---
     if event in KEYS_TO_AUTOSAVE:
@@ -3538,6 +3702,7 @@ while True:
             reset_crop_state()
             if video_path and current_image_bytes:
                 graph.erase()
+                window.peak_overlay_fig_id = None
                 graph.draw_image(data=current_image_bytes, location=(image_offset_x, image_offset_y))
             update_peak_mask_preview(window, values)
             save_settings(window, values)
@@ -3823,6 +3988,7 @@ while True:
 
         reset_crop_state()
         graph.erase()
+        window.peak_overlay_fig_id = None
 
         orig_w, orig_h, duration_ms = video_manager.open(video_path).values()
 
@@ -4546,6 +4712,7 @@ while True:
 
             reset_crop_state()
             graph.erase()
+            window.peak_overlay_fig_id = None
 
             orig_w, orig_h, duration_ms = video_manager.open(v_path).values()
             bt = get_valid_brightness_threshold(args.get('brightness_threshold'))
@@ -4672,6 +4839,7 @@ while True:
         reset_crop_state()
         if video_path and current_image_bytes:
             graph.erase()
+            window.peak_overlay_fig_id = None
             graph.draw_image(data=current_image_bytes, location=(image_offset_x, image_offset_y))
         update_peak_mask_preview(window, values)
         save_settings(window, values)
